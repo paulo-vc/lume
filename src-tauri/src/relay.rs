@@ -96,6 +96,8 @@ async fn build(track_tx: Option<mpsc::UnboundedSender<Arc<dyn TrackRemote>>>, ex
             .with_handler(Arc::new(Handler { gather_tx, track_tx }))
             .with_runtime(runtime)
             .with_udp_addrs(addrs)
+            // TCP: quem está numa rede que bloqueia UDP liga para cá por TCP (a ponte).
+            .with_tcp_addrs(crate::net::tcp_addrs(mapping))
             .build()
             .await
             .map_err(|x| e(&x))?,
@@ -109,7 +111,7 @@ async fn local_sdp(pc: &Arc<dyn PeerConnection>, gather: &mut mpsc::Receiver<()>
     if let Some(m) = mapping {
         sdp = crate::net::add_public_candidate(&sdp, m);
     }
-    Ok(sdp)
+    Ok(crate::net::test_tcp_only(sdp))
 }
 
 /// O último pacote de vídeo da fonte diz o SSRC a quem pedir quadro-chave.
@@ -184,8 +186,10 @@ impl Relay {
 
     pub async fn pull_answer(&self, source: &str, sdp: String) -> Result<(), String> {
         let pc = self.sources.lock().await.get(source).map(|s| s.pc.clone()).ok_or("Retransmissão não iniciada")?;
-        let ans = RTCSessionDescription::answer(sdp).map_err(|x| x.to_string())?;
-        pc.set_remote_description(ans).await.map_err(|x| x.to_string())
+        let ans = RTCSessionDescription::answer(sdp.clone()).map_err(|x| x.to_string())?;
+        pc.set_remote_description(ans).await.map_err(|x| x.to_string())?;
+        crate::net::dial_tcp(&pc, &sdp).await;
+        Ok(())
     }
 
     /// Alguém quer assistir `source` pelo anfitrião: recebe a oferta dele e devolve a resposta.
@@ -339,5 +343,56 @@ impl Relay {
         for n in names {
             self.stop(&n).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::Engine;
+
+    /// A ponte por TCP: o anfitrião puxa a tela de um convidado cuja rede bloqueia UDP.
+    /// Os candidatos UDP são tirados das duas descrições, então só sobra TCP.
+    /// Transmite a tela principal. `cargo test ponte_tcp_lume -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn ponte_tcp_lume() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let states = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let s2 = states.clone();
+            let engine = Arc::new(Engine::new(Arc::new(move |ev: &str, v: serde_json::Value| {
+                if ev == "peer-state" {
+                    println!("[{ev}] {v}");
+                    s2.lock().unwrap().push(v[1].as_str().unwrap_or("").to_string());
+                }
+            })));
+            engine.start_share("m:1", "Tela 1".into()).unwrap();
+
+            let relay = Relay::default();
+            let offer = crate::net::strip_udp(&relay.pull_offer("amigo").await.unwrap());
+            assert!(!offer.contains(" udp "), "sobrou candidato UDP");
+            assert!(offer.contains("tcptype passive"), "a retransmissão não escuta TCP:\n{offer}");
+            let (pc, answer) = engine.accept_guest("@relay".into(), offer).await.unwrap();
+            let answer = crate::net::strip_udp(&answer);
+            relay.pull_answer("amigo", answer).await.unwrap();
+
+            let mut video = relay.sources.lock().await.get("amigo").unwrap().video.subscribe();
+            let t0 = Instant::now();
+            let (mut packets, mut bytes) = (0u32, 0usize);
+            while t0.elapsed() < Duration::from_secs(12) {
+                if let Ok(Ok(p)) = tokio::time::timeout(Duration::from_millis(500), video.recv()).await {
+                    packets += 1;
+                    bytes += p.payload.len();
+                }
+            }
+            println!("estados: {:?}", states.lock().unwrap());
+            println!("{packets} pacotes de vídeo por TCP em 12 s ({} kB)", bytes / 1024);
+            engine.stop_share();
+            let _ = pc.close().await;
+            relay.stop_all().await;
+            assert!(states.lock().unwrap().iter().any(|s| s == "connected"), "não conectou por TCP");
+            assert!(packets > 100, "pouco vídeo chegou: {packets} pacotes");
+        });
     }
 }
