@@ -472,6 +472,57 @@ async fn expose_offer(sdp: String) -> String {
     net::expose_offer(&sdp).await
 }
 
+// ---------- modo de compatibilidade da placa de vídeo ----------
+// Para PCs em que transmitir deixa a tela com defeito ou pesado: a conversão da imagem vai pela
+// CPU (sem o processador de vídeo da placa) e a janela do app deixa de usar os planos de
+// sobreposição de hardware (MPO) para mostrar vídeo. Fica guardado num arquivo porque a parte da
+// janela só vale quando o app abre.
+
+fn compat_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| std::path::Path::new(&d).join("app.lume.desktop").join("compat"))
+}
+
+fn compat_saved() -> bool {
+    compat_file().is_some_and(|f| f.exists())
+}
+
+#[tauri::command]
+fn get_compat() -> bool {
+    compat_saved()
+}
+
+#[tauri::command]
+fn set_compat(on: bool) -> Result<(), String> {
+    crate::gpu::COMPAT.store(on, Ordering::SeqCst);
+    let f = compat_file().ok_or("Pasta de dados não encontrada")?;
+    if on {
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&f, b"1").map_err(|e| e.to_string())
+    } else {
+        match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Antes de a janela abrir: no modo de compatibilidade, o WebView2 mostra vídeo sem os planos de
+/// sobreposição de hardware (junta ao que já estiver na variável, ex.: a porta de depuração dos testes).
+fn apply_compat_at_start() {
+    if !compat_saved() {
+        return;
+    }
+    crate::gpu::COMPAT.store(true, Ordering::SeqCst);
+    const VAR: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+    let flag = "--disable-direct-composition-video-overlays";
+    let cur = std::env::var(VAR).unwrap_or_default();
+    if !cur.contains(flag) {
+        std::env::set_var(VAR, format!("{cur} {flag}").trim());
+    }
+}
+
 #[tauri::command]
 fn cancel_join(st: State<AppState>) {
     if let Some(n) = st.guest_cancel.lock().unwrap().take() {
@@ -480,6 +531,7 @@ fn cancel_join(st: State<AppState>) {
 }
 
 pub fn run() {
+    apply_compat_at_start();
     tauri::Builder::default()
         .setup(|app| {
             tauri::async_runtime::spawn(net::probe());
@@ -530,7 +582,9 @@ pub fn run() {
             relay_drop_viewer,
             relay_stop,
             app_version,
-            open_update
+            open_update,
+            get_compat,
+            set_compat
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o Lume");
