@@ -218,6 +218,7 @@ impl Engine {
         let mapping = if name.starts_with('@') { None } else { crate::net::open_port().await };
         let addrs = crate::net::udp_addrs(mapping);
         let runtime = webrtc::runtime::default_runtime().ok_or("runtime indisponível")?;
+        let local = name.starts_with('@') && name != "@relay";
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_configuration(config)
@@ -227,6 +228,8 @@ impl Engine {
                 .with_runtime(runtime)
                 // IPv6 também: muitos provedores (CGNAT no IPv4) dão IPv6 público, que conecta direto.
                 .with_udp_addrs(addrs)
+                // TCP: a ponte para quem está numa rede que bloqueia UDP (a prévia local não precisa).
+                .with_tcp_addrs(if local { vec![] } else { crate::net::tcp_addrs(mapping) })
                 .build()
                 .await
                 .map_err(|x| e(&x))?,
@@ -268,8 +271,11 @@ impl Engine {
             .map_err(|x| e(&x))?,
         );
 
-        let offer = RTCSessionDescription::offer(offer_sdp).map_err(|x| e(&x))?;
+        let offer = RTCSessionDescription::offer(offer_sdp.clone()).map_err(|x| e(&x))?;
         pc.set_remote_description(offer).await.map_err(|x| e(&x))?;
+        // Se o outro lado escuta TCP (ex.: a retransmissão do anfitrião), liga para ele por TCP
+        // também: é o caminho que sobra quando a rede daqui bloqueia UDP.
+        crate::net::dial_tcp(&pc, &offer_sdp).await;
         let sender = pc.add_track(track.clone() as Arc<dyn TrackLocal>).await.map_err(|x| e(&x))?;
         let asender = pc.add_track(atrack.clone() as Arc<dyn TrackLocal>).await.map_err(|x| e(&x))?;
         // Pedidos de quadro-chave de quem assiste (PLI/FIR): quando a imagem estraga por pacote
@@ -302,6 +308,7 @@ impl Engine {
         if let Some(m) = mapping {
             sdp = crate::net::add_public_candidate(&sdp, m);
         }
+        let sdp = crate::net::test_tcp_only(sdp);
 
         // Estado da conexão -> interface; ao conectar começa a enviar os quadros.
         let (engine, app, n) = (self.clone(), self.app.clone(), name.clone());
@@ -668,6 +675,95 @@ await pc.setRemoteDescription({type:'answer',sdp:a});})()</script>"#;
             engine.stop_share();
             let _ = pc.close().await;
         });
+    }
+
+    /// A ponte por TCP com o navegador de verdade (Edge sem janela, perfil próprio do teste):
+    /// a resposta do Lume vai sem candidatos UDP (`LUME_TEST_TCP_ONLY=1`), como se a rede de quem
+    /// assiste bloqueasse UDP. A página conta quadros decodificados e diz por onde conectou.
+    /// `cargo test ponte_tcp_navegador -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn ponte_tcp_navegador() {
+        use std::io::{Read, Write};
+        const PAGE: &str = r#"<!doctype html><video id=v autoplay playsinline muted></video><script>
+(async()=>{const pc=new RTCPeerConnection();
+pc.addTransceiver('video',{direction:'recvonly'});pc.addTransceiver('audio',{direction:'recvonly'});pc.createDataChannel('ctl');
+const ms=new MediaStream();pc.ontrack=e=>{ms.addTrack(e.track);v.srcObject=ms};
+await pc.setLocalDescription(await pc.createOffer());
+await new Promise(r=>{pc.onicegatheringstatechange=()=>pc.iceGatheringState==='complete'&&r();setTimeout(r,4000)});
+const a=await (await fetch('/offer',{method:'POST',body:pc.localDescription.sdp})).text();
+await pc.setRemoteDescription({type:'answer',sdp:a});
+await new Promise(r=>setTimeout(r,15000));
+const st=await pc.getStats();let pair=null,frames=0,local=null;
+st.forEach(s=>{if(s.type==='transport'&&s.selectedCandidatePairId)pair=st.get(s.selectedCandidatePairId);
+if(s.type==='inbound-rtp'&&s.kind==='video')frames=s.framesDecoded||0;});
+if(pair)local=st.get(pair.localCandidateId);
+await fetch('/report',{method:'POST',body:JSON.stringify({state:pc.connectionState,frames,protocol:local&&local.protocol,tcpType:local&&local.tcpType})});})()</script>"#;
+        unsafe { std::env::set_var("LUME_TEST_TCP_ONLY", "1") };
+        let srv = std::net::TcpListener::bind("127.0.0.1:8766").unwrap();
+        let read_req = |s: &mut std::net::TcpStream| -> (String, String) {
+            let mut buf = vec![];
+            let mut tmp = [0u8; 8192];
+            loop {
+                let n = s.read(&mut tmp).unwrap_or(0);
+                if n == 0 && !String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+                    return (String::new(), String::new());
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let txt = String::from_utf8_lossy(&buf).to_string();
+                if let Some(h) = txt.find("\r\n\r\n") {
+                    let len = txt[..h].lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if buf.len() >= h + 4 + len || n == 0 {
+                        return (txt[..h].lines().next().unwrap_or("").to_string(), txt[h + 4..].to_string());
+                    }
+                }
+            }
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let engine = Arc::new(Engine::new(Arc::new(|ev: &str, v: serde_json::Value| {
+            if ev == "peer-state" {
+                println!("[{ev}] {v}")
+            }
+        })));
+        engine.start_share("m:1", "Tela 1".into()).unwrap();
+        let profile = std::env::temp_dir().join(format!("lume-teste-tcp-{}", std::process::id()));
+        let mut edge = std::process::Command::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+            .args(["--headless=new", "--no-first-run", "--autoplay-policy=no-user-gesture-required", "http://127.0.0.1:8766/"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .spawn()
+            .expect("Edge não encontrado");
+        let mut pcs = vec![];
+        let report = loop {
+            let (mut c, _) = srv.accept().unwrap();
+            let (line, body) = read_req(&mut c);
+            if line.starts_with("POST /offer") {
+                // UDP fora dos dois lados: a rede "bloqueada" não deixa o navegador usar UDP.
+                let (pc, answer) = rt.block_on(engine.accept_guest("Teste".into(), crate::net::strip_udp(&body))).unwrap();
+                assert!(!answer.contains(" udp "), "a resposta ainda tem UDP");
+                pcs.push(pc);
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+            } else if line.starts_with("POST /report") {
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                break body;
+            } else if !line.is_empty() {
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}", PAGE.len());
+            }
+        };
+        // Fecha só o Edge que este teste abriu (e os processos filhos dele).
+        let _ = std::process::Command::new("taskkill").args(["/PID", &edge.id().to_string(), "/T", "/F"]).output();
+        let _ = edge.wait();
+        engine.stop_share();
+        rt.block_on(async {
+            for pc in pcs {
+                let _ = pc.close().await;
+            }
+        });
+        let _ = std::fs::remove_dir_all(&profile);
+        println!("navegador: {report}");
+        let r: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(r["state"], "connected");
+        assert_eq!(r["protocol"], "tcp");
+        assert!(r["frames"].as_u64().unwrap_or(0) > 30, "poucos quadros: {report}");
     }
 }
 

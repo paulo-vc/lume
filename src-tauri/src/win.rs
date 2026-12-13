@@ -82,7 +82,7 @@ fn listen_requests(app: AppHandle, keys: Keys) -> (Arc<Bus>, tokio::task::JoinHa
             if req.name.is_empty() {
                 req.name = "Convidado".into();
             }
-            let _ = app.emit("join-request", serde_json::json!({ "id": req.id, "name": req.name, "av": req.av, "proof": !req.proof.is_empty() }));
+            let _ = app.emit("join-request", serde_json::json!({ "id": req.id, "name": req.name, "av": req.av, "proof": !req.proof.is_empty(), "score": req.score.min(3) }));
             h.pending.insert(req.id.clone(), (req, Instant::now()));
         }
     });
@@ -147,7 +147,7 @@ async fn approve_request(st: State<'_, AppState>, id: String) -> Result<String, 
         if h.members.len() + 1 >= room::MAX_MEMBERS {
             h.pending.remove(&id);
             h.accepting.remove(&id);
-            answer(h, &id, &JoinRes { ok: false, sdp: String::new(), why: "A sala está cheia".into() });
+            answer(h, &id, &JoinRes { ok: false, sdp: String::new(), why: "A sala está cheia".into(), swap: None });
             return Err("A sala está cheia. Remova alguém para liberar uma vaga.".into());
         }
         // Nome repetido não barra ninguém: vira "Nome (2)".
@@ -168,12 +168,12 @@ async fn approve_request(st: State<'_, AppState>, id: String) -> Result<String, 
         h.accepting.remove(&id);
         match made {
             Ok((pc, sdp)) => {
-                answer(h, &id, &JoinRes { ok: true, sdp, why: String::new() });
+                answer(h, &id, &JoinRes { ok: true, sdp, why: String::new(), swap: None });
                 pc
             }
             Err(e) => {
                 h.members.retain(|m| *m != req.name);
-                answer(h, &id, &JoinRes { ok: false, sdp: String::new(), why: "O anfitrião não conseguiu abrir a conexão".into() });
+                answer(h, &id, &JoinRes { ok: false, sdp: String::new(), why: "O anfitrião não conseguiu abrir a conexão".into(), swap: None });
                 return Err(e);
             }
         }
@@ -182,11 +182,27 @@ async fn approve_request(st: State<'_, AppState>, id: String) -> Result<String, 
     Ok(req.name)
 }
 
+/// Passa a sala para quem pediu: a rede deste PC não recebe conexões e a de quem pediu recebe.
+/// Responde ao pedido com o nome da sala e uma senha de uma vez só; quem pediu abre a sala com o
+/// mesmo código e este PC entra nela provando a senha. Devolve a senha (para o próprio pedido).
+#[tauri::command]
+fn swap_request(st: State<AppState>, id: String) -> Result<String, String> {
+    let mut g = st.host.lock().unwrap();
+    let h = g.as_mut().ok_or("Nenhuma sala aberta")?;
+    if h.accepting.contains(&id) || h.pending.remove(&id).is_none() {
+        return Err("Esse pedido não existe mais".into());
+    }
+    let token = format!("{}{}", room::new_id(), room::new_id());
+    let swap = room::Swap { name: h.name.clone(), token: token.clone() };
+    answer(h, &id, &JoinRes { ok: true, sdp: String::new(), why: String::new(), swap: Some(swap) });
+    Ok(token)
+}
+
 #[tauri::command]
 fn deny_request(st: State<AppState>, id: String) {
     if let Some(h) = st.host.lock().unwrap().as_mut() {
         if !h.accepting.contains(&id) && h.pending.remove(&id).is_some() {
-            answer(h, &id, &JoinRes { ok: false, sdp: String::new(), why: "O anfitrião recusou a entrada".into() });
+            answer(h, &id, &JoinRes { ok: false, sdp: String::new(), why: "O anfitrião recusou a entrada".into(), swap: None });
         }
     }
 }
@@ -318,13 +334,22 @@ fn set_quality(st: State<AppState>, quality: Quality) {
 
 // ---------- convidado ----------
 
-/// Manda o pedido de entrada pelo relay e espera o anfitrião aceitar. Devolve a resposta SDP.
+/// Manda o pedido de entrada pelo relay e espera o anfitrião aceitar. Devolve a resposta SDP
+/// (texto) ou, se o anfitrião passou a sala para cá, `{ swap: { name, token } }`.
 #[tauri::command]
-async fn join_room(st: State<'_, AppState>, code: String, name: String, av: String, uid: String, offer_sdp: String) -> Result<String, String> {
+async fn join_room(
+    st: State<'_, AppState>,
+    code: String,
+    name: String,
+    av: String,
+    uid: String,
+    offer_sdp: String,
+    score: Option<u8>,
+) -> Result<serde_json::Value, String> {
     let keys = Keys::from_code(&code)?;
     let id = room::new_id();
     let proof = if uid.is_empty() { String::new() } else { room::proof(&uid, &id, &offer_sdp) };
-    let req = JoinReq { id, name: name.chars().take(32).collect(), sdp: offer_sdp, av, proof };
+    let req = JoinReq { id, name: name.chars().take(32).collect(), sdp: offer_sdp, av, proof, score: score.unwrap_or(0).min(3) };
     let (bus, mut rx) = Bus::start(keys.answer(&req.id));
     let cancel = Arc::new(Notify::new());
     *st.guest_cancel.lock().unwrap() = Some(cancel.clone());
@@ -347,7 +372,18 @@ async fn join_room(st: State<'_, AppState>, code: String, name: String, av: Stri
             msg = rx.recv() => {
                 let Some(msg) = msg else { return Err("Conexão com os servidores de encontro caiu".into()) };
                 let Some(res) = keys.open::<JoinRes>(&msg) else { continue };
-                return if res.ok { Ok(res.sdp) } else { Err(if res.why.is_empty() { "O anfitrião recusou a entrada".into() } else { res.why }) };
+                if !res.ok {
+                    return Err(if res.why.is_empty() { "O anfitrião recusou a entrada".into() } else { res.why });
+                }
+                if let Some(s) = res.swap {
+                    let token_ok = s.token.len() == 32 && s.token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+                    if !token_ok {
+                        return Err("Resposta do anfitrião inválida".into());
+                    }
+                    let name: String = s.name.trim().chars().take(40).collect();
+                    return Ok(serde_json::json!({ "swap": { "name": name, "token": s.token } }));
+                }
+                return Ok(serde_json::json!(res.sdp));
             }
         }
     }
@@ -466,6 +502,7 @@ pub fn run() {
             new_code,
             relays_online,
             approve_request,
+            swap_request,
             deny_request,
             remove_peer,
             list_requests,

@@ -47,8 +47,17 @@ struct State {
     via: Via,
     lan: Option<Lan>,
     v6_open: bool,
-    /// portas abertas agora: porta -> (como foi aberta no IPv4, se abriu janela no IPv6)
-    open: Vec<(u16, Via, bool)>,
+    /// portas abertas agora: porta, como foi aberta no IPv4, se abriu janela no IPv6 e se a
+    /// mesma porta também foi aberta em TCP (a ponte para redes que bloqueiam UDP)
+    open: Vec<Opened>,
+}
+
+#[derive(Clone, Copy)]
+struct Opened {
+    port: u16,
+    via: Via,
+    v6: bool,
+    tcp: bool,
 }
 
 static STATE: Mutex<State> =
@@ -81,11 +90,15 @@ fn home_ip() -> Option<Ipv4Addr> {
     })
 }
 
-/// Uma porta livre aqui no IPv4 e no IPv6 (a conexão vai usar a mesma nos dois).
+/// Uma porta livre aqui no IPv4 e no IPv6, em UDP e em TCP (a conexão vai usar a mesma em tudo).
 fn free_port() -> Option<u16> {
     for _ in 0..8 {
         let port = 40000 + rand::random::<u16>() % 20000;
-        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() && std::net::UdpSocket::bind(("::", port)).is_ok() {
+        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
+            && std::net::UdpSocket::bind(("::", port)).is_ok()
+            && std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
+            && std::net::TcpListener::bind(("::", port)).is_ok()
+        {
             return Some(port);
         }
     }
@@ -117,10 +130,10 @@ pub async fn probe() {
         // Sem UPnP: tenta PCP/NAT-PMP com uma porta de teste de vida curta.
         if st.via == Via::Nothing {
             if let Some(p) = free_port() {
-                if let Some((ext, _)) = pcp::map_v4(&lan, local, p, 30).await {
+                if let Some((ext, _)) = pcp::map_v4(&lan, local, pcp::UDP, p, 30).await {
                     st.external = Some(ext);
                     st.via = Via::Pcp;
-                    let _ = pcp::map_v4(&lan, local, p, 0).await;
+                    let _ = pcp::map_v4(&lan, local, pcp::UDP, p, 0).await;
                 }
             }
         }
@@ -128,9 +141,9 @@ pub async fn probe() {
     // IPv6 público: o roteador abre a janela do firewall?
     if lan.ip6.is_some() {
         if let Some(p) = free_port() {
-            st.v6_open = pcp::pinhole_v6(&lan, p, 30).await;
+            st.v6_open = pcp::pinhole_v6(&lan, pcp::UDP, p, 30).await;
             if st.v6_open {
-                let _ = pcp::pinhole_v6(&lan, p, 0).await;
+                let _ = pcp::pinhole_v6(&lan, pcp::UDP, p, 0).await;
             }
         }
     }
@@ -236,6 +249,8 @@ pub struct Mapping {
     /// a janela do IPv6 foi aberta para esta porta
     #[allow(dead_code)]
     pub v6: bool,
+    /// IP público e porta lá fora em TCP: a ponte para quem está numa rede que bloqueia UDP
+    pub tcp: Option<(Ipv4Addr, u16)>,
 }
 
 /// Endereços para a conexão escutar: a porta aberta no IPv4 e no IPv6, ou qualquer uma.
@@ -246,7 +261,14 @@ pub fn udp_addrs(m: Option<Mapping>) -> Vec<String> {
     }
 }
 
-async fn open_v4(st: &State, port: u16, lifetime: u32) -> Option<(Ipv4Addr, u16)> {
+/// Endereços TCP para a conexão escutar: a mesma porta do UDP quando o roteador abriu, senão
+/// qualquer uma. Mesmo sem porta aberta, escutar TCP é o que faz a conexão ter o candidato
+/// "ativo", que liga para o lado que escuta (ex.: a retransmissão do anfitrião).
+pub fn tcp_addrs(m: Option<Mapping>) -> Vec<String> {
+    udp_addrs(m)
+}
+
+async fn open_v4(st: &State, proto: PortMappingProtocol, port: u16, lifetime: u32) -> Option<(Ipv4Addr, u16)> {
     let (local, external) = (st.local?, st.external?);
     if is_cgnat(external) {
         return None; // abrir porta não adianta: o endereço público é do provedor
@@ -255,49 +277,64 @@ async fn open_v4(st: &State, port: u16, lifetime: u32) -> Option<(Ipv4Addr, u16)
         Via::Upnp => {
             let gw = st.gw.as_ref()?;
             let addr = SocketAddr::new(IpAddr::V4(local), port);
-            let ok = tokio::time::timeout(Duration::from_secs(3), gw.add_port(PortMappingProtocol::UDP, port, addr, lifetime, "Lume")).await.is_ok_and(|r| r.is_ok());
+            let ok = tokio::time::timeout(Duration::from_secs(3), gw.add_port(proto, port, addr, lifetime, "Lume")).await.is_ok_and(|r| r.is_ok());
             ok.then_some((external, port))
         }
-        Via::Pcp => pcp::map_v4(st.lan.as_ref()?, local, port, lifetime).await,
+        Via::Pcp => pcp::map_v4(st.lan.as_ref()?, local, pcp_proto(proto), port, lifetime).await,
         Via::Nothing => None,
     }
 }
 
-/// Abre uma porta UDP para uma conexão (IPv4 e/ou IPv6). None se o roteador não abrir nada.
+fn pcp_proto(p: PortMappingProtocol) -> u8 {
+    match p {
+        PortMappingProtocol::TCP => pcp::TCP,
+        PortMappingProtocol::UDP => pcp::UDP,
+    }
+}
+
+/// Abre uma porta para uma conexão (IPv4 e/ou IPv6), em UDP e também em TCP para a ponte.
+/// None se o roteador não abrir nada em UDP.
 pub async fn open_port() -> Option<Mapping> {
     probe().await;
     let port = free_port()?;
     let mut st = STATE.lock().await;
-    let external = open_v4(&st, port, 7200).await;
-    let v6 = st.v6_open && pcp::pinhole_v6(st.lan.as_ref()?, port, 7200).await;
+    let external = open_v4(&st, PortMappingProtocol::UDP, port, 7200).await;
+    let lan = st.lan.clone()?;
+    let v6 = st.v6_open && pcp::pinhole_v6(&lan, pcp::UDP, port, 7200).await;
     if external.is_none() && !v6 {
         return None;
     }
+    // TCP é extra: se o roteador recusar, a conexão segue só com UDP.
+    let tcp = if external.is_some() { open_v4(&st, PortMappingProtocol::TCP, port, 7200).await } else { None };
+    let tcp6 = v6 && pcp::pinhole_v6(&lan, pcp::TCP, port, 7200).await;
     let via = if external.is_some() { st.via } else { Via::Nothing };
-    st.open.push((port, via, v6));
-    Some(Mapping { port, external, v6 })
+    st.open.push(Opened { port, via, v6, tcp: tcp.is_some() || tcp6 });
+    Some(Mapping { port, external, v6, tcp })
 }
 
 pub async fn close_port(port: u16) {
     let mut st = STATE.lock().await;
-    let Some(i) = st.open.iter().position(|o| o.0 == port) else { return };
-    let (_, via, v6) = st.open.remove(i);
-    match via {
-        Via::Upnp => {
-            if let Some(gw) = &st.gw {
-                let _ = tokio::time::timeout(Duration::from_secs(3), gw.remove_port(PortMappingProtocol::UDP, port)).await;
+    let Some(i) = st.open.iter().position(|o| o.port == port) else { return };
+    let o = st.open.remove(i);
+    let protos: &[PortMappingProtocol] = if o.tcp { &[PortMappingProtocol::UDP, PortMappingProtocol::TCP] } else { &[PortMappingProtocol::UDP] };
+    for &proto in protos {
+        match o.via {
+            Via::Upnp => {
+                if let Some(gw) = &st.gw {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), gw.remove_port(proto, port)).await;
+                }
             }
-        }
-        Via::Pcp => {
-            if let (Some(lan), Some(local)) = (&st.lan, st.local) {
-                let _ = pcp::map_v4(lan, local, port, 0).await;
+            Via::Pcp => {
+                if let (Some(lan), Some(local)) = (&st.lan, st.local) {
+                    let _ = pcp::map_v4(lan, local, pcp_proto(proto), port, 0).await;
+                }
             }
+            Via::Nothing => {}
         }
-        Via::Nothing => {}
-    }
-    if v6 {
-        if let Some(lan) = &st.lan {
-            let _ = pcp::pinhole_v6(lan, port, 0).await;
+        if o.v6 {
+            if let Some(lan) = &st.lan {
+                let _ = pcp::pinhole_v6(lan, pcp_proto(proto), port, 0).await;
+            }
         }
     }
 }
@@ -326,12 +363,12 @@ pub async fn expose_offer(sdp: &str) -> String {
     }
     let mut opened: HashMap<u16, (Option<(Ipv4Addr, u16)>, bool)> = HashMap::new();
     for p in ports {
-        let v4 = open_v4(&st, p, 3600).await;
-        let v6 = ip6.is_some() && pcp::pinhole_v6(st.lan.as_ref().unwrap(), p, 3600).await;
+        let v4 = open_v4(&st, PortMappingProtocol::UDP, p, 3600).await;
+        let v6 = ip6.is_some() && pcp::pinhole_v6(st.lan.as_ref().unwrap(), pcp::UDP, p, 3600).await;
         if v4.is_some() || v6 {
             opened.insert(p, (v4, v6));
             let via = if v4.is_some() { st.via } else { Via::Nothing };
-            st.open.push((p, via, v6));
+            st.open.push(Opened { port: p, via, v6, tcp: false });
         }
     }
     let mut out = String::with_capacity(sdp.len() + 300);
@@ -355,23 +392,79 @@ pub async fn expose_offer(sdp: &str) -> String {
     out
 }
 
-/// Acrescenta o endereço público como candidato (srflx) ao lado do candidato local dessa porta.
+/// Acrescenta o endereço público como candidato (srflx) ao lado do candidato local dessa porta:
+/// em UDP e, se o roteador abriu TCP, também o TCP "passivo" (a ponte: quem está numa rede que
+/// bloqueia UDP liga para cá por TCP, como se abrisse um site).
 pub fn add_public_candidate(sdp: &str, m: Mapping) -> String {
-    let Some((ext, eport)) = m.external else { return sdp.to_string() };
-    let mut out = String::with_capacity(sdp.len() + 200);
+    if m.external.is_none() && m.tcp.is_none() {
+        return sdp.to_string();
+    }
+    let mut out = String::with_capacity(sdp.len() + 300);
+    let mut tcp_done = false;
     for line in sdp.split_inclusive('\n') {
         out.push_str(line);
         let t = line.trim_end();
         let Some(rest) = t.strip_prefix("a=candidate:") else { continue };
         let f: Vec<&str> = rest.split_whitespace().collect();
-        // foundation componente transporte prioridade ip porta typ host
-        if f.len() >= 8 && f[2].eq_ignore_ascii_case("udp") && f[5] == m.port.to_string() && f[7] == "host" && f[4].parse::<Ipv4Addr>().is_ok() {
-            let prio: u64 = f[3].parse().unwrap_or(0);
-            let prio = (prio / 2).max(1); // abaixo do candidato local (rede de casa continua preferida)
-            out.push_str(&format!("a=candidate:{}9 {} udp {} {} {} typ srflx raddr {} rport {}\r\n", f[0], f[1], prio, ext, eport, f[4], m.port));
+        // foundation componente transporte prioridade ip porta typ host [tcptype passive]
+        if f.len() < 8 || f[5] != m.port.to_string() || f[7] != "host" || f[4].parse::<Ipv4Addr>().is_err() {
+            continue;
+        }
+        let prio: u64 = f[3].parse().unwrap_or(0);
+        let prio = (prio / 2).max(1); // abaixo do candidato local (rede de casa continua preferida)
+        if f[2].eq_ignore_ascii_case("udp") {
+            if let Some((ext, eport)) = m.external {
+                out.push_str(&format!("a=candidate:{}9 {} udp {} {} {} typ srflx raddr {} rport {}\r\n", f[0], f[1], prio, ext, eport, f[4], m.port));
+            }
+        } else if f[2].eq_ignore_ascii_case("tcp") && f.get(9) == Some(&"passive") && !tcp_done {
+            if let Some((ext, eport)) = m.tcp {
+                tcp_done = true; // um só: todas as placas chegam pelo mesmo IP público
+                out.push_str(&format!("a=candidate:{}7 {} tcp {} {} {} typ srflx raddr {} rport {} tcptype passive\r\n", f[0], f[1], prio, ext, eport, f[4], m.port));
+            }
         }
     }
     out
+}
+
+/// Candidatos TCP "passivos" (quem escuta) de uma descrição recebida. A biblioteca só liga para
+/// eles quando chegam por `add_ice_candidate`, não dentro do SDP; quem recebe a descrição passa
+/// cada um por lá para a conexão TCP de fato acontecer.
+pub fn tcp_passive_candidates(sdp: &str) -> Vec<String> {
+    sdp.lines()
+        .filter_map(|l| l.trim_end().strip_prefix("a="))
+        .filter(|c| {
+            let f: Vec<&str> = c.split_whitespace().collect();
+            c.starts_with("candidate:") && f.len() >= 8 && f[2].eq_ignore_ascii_case("tcp") && f.windows(2).any(|w| w == ["tcptype", "passive"])
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Depois de receber a descrição do outro lado: liga por TCP para cada candidato que escuta.
+pub async fn dial_tcp(pc: &std::sync::Arc<dyn webrtc::peer_connection::PeerConnection>, remote_sdp: &str) {
+    for candidate in tcp_passive_candidates(remote_sdp) {
+        let init = rtc::peer_connection::transport::RTCIceCandidateInit { candidate, sdp_mline_index: Some(0), ..Default::default() };
+        let _ = pc.add_ice_candidate(init).await;
+    }
+}
+
+/// Só para teste: `LUME_TEST_TCP_ONLY=1` tira os candidatos UDP das descrições que este Lume
+/// manda, como se a rede bloqueasse UDP. Assim dá para ver a ponte por TCP funcionando numa
+/// rede normal.
+pub fn test_tcp_only(sdp: String) -> String {
+    if std::env::var("LUME_TEST_TCP_ONLY").as_deref() != Ok("1") {
+        return sdp;
+    }
+    strip_udp(&sdp)
+}
+
+pub(crate) fn strip_udp(sdp: &str) -> String {
+    sdp.split_inclusive('\n')
+        .filter(|l| {
+            let Some(c) = l.trim_end().strip_prefix("a=candidate:") else { return true };
+            !c.split_whitespace().nth(2).is_some_and(|t| t.eq_ignore_ascii_case("udp"))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -388,10 +481,29 @@ mod tests {
     #[test]
     fn adds_candidate() {
         let sdp = "v=0\r\na=candidate:1 1 udp 2130706431 192.168.0.10 45000 typ host\r\na=candidate:2 1 udp 2130706431 192.168.0.10 50000 typ host\r\n";
-        let m = Mapping { port: 45000, external: Some(("177.10.20.30".parse().unwrap(), 45000)), v6: false };
+        let m = Mapping { port: 45000, external: Some(("177.10.20.30".parse().unwrap(), 45000)), v6: false, tcp: None };
         let out = add_public_candidate(sdp, m);
         assert!(out.contains("a=candidate:19 1 udp 1065353215 177.10.20.30 45000 typ srflx raddr 192.168.0.10 rport 45000\r\n"));
         assert_eq!(out.matches("typ srflx").count(), 1);
+    }
+
+    #[test]
+    fn adds_tcp_candidate() {
+        let sdp = "v=0\r\na=candidate:1 1 udp 2130706431 192.168.0.10 45000 typ host\r\n\
+                   a=candidate:3 1 tcp 1671430143 192.168.0.10 45000 typ host tcptype passive\r\n\
+                   a=candidate:4 1 tcp 1671430143 10.0.0.2 45000 typ host tcptype passive\r\n\
+                   a=candidate:5 1 tcp 1671430143 192.168.0.10 9 typ host tcptype active\r\n";
+        let ext = ("177.10.20.30".parse().unwrap(), 45000);
+        let m = Mapping { port: 45000, external: Some(ext), v6: false, tcp: Some(ext) };
+        let out = add_public_candidate(sdp, m);
+        assert!(out.contains("a=candidate:37 1 tcp 835715071 177.10.20.30 45000 typ srflx raddr 192.168.0.10 rport 45000 tcptype passive\r\n"), "{out}");
+        assert_eq!(out.matches("tcp 835715071").count(), 1, "um candidato TCP público só");
+        let passive = tcp_passive_candidates(&out);
+        assert_eq!(passive.len(), 3);
+        assert!(passive.iter().all(|c| c.starts_with("candidate:") && c.ends_with("tcptype passive")));
+        let only = strip_udp(&out);
+        assert!(!only.contains(" udp "));
+        assert_eq!(only.matches("a=candidate:").count(), 4);
     }
 
     /// Mostra o que o roteador daqui permite. `cargo test upnp_here -- --ignored --nocapture`
@@ -407,7 +519,7 @@ mod tests {
             let s = status().await;
             println!("status: abre porta={} ({}) cgnat={} ipv6={} janela ipv6={}", s.upnp, s.method, s.cgnat, s.ipv6, s.ipv6_open);
             if let Some(m) = open_port().await {
-                println!("porta {} aberta: ipv4={:?} ipv6={}", m.port, m.external, m.v6);
+                println!("porta {} aberta: ipv4={:?} ipv6={} tcp={:?}", m.port, m.external, m.v6, m.tcp);
                 close_port(m.port).await;
             } else {
                 println!("não foi possível abrir porta");

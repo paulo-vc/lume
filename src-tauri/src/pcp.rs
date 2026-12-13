@@ -10,7 +10,8 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 
 const PORT: u16 = 5351;
-const UDP: u8 = 17;
+pub const UDP: u8 = 17;
+pub const TCP: u8 = 6;
 
 /// A rede de casa, vista pela placa que sai para a internet.
 #[derive(Clone, Debug, Default)]
@@ -57,7 +58,7 @@ async fn ask(to: SocketAddr, from: IpAddr, req: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Pedido MAP do PCP. Devolve (IP externo, porta externa). `lifetime` 0 apaga a regra.
-async fn pcp_map(gw: SocketAddr, client: IpAddr, port: u16, lifetime: u32) -> Option<(IpAddr, u16)> {
+async fn pcp_map(gw: SocketAddr, client: IpAddr, proto: u8, port: u16, lifetime: u32) -> Option<(IpAddr, u16)> {
     let mut req = vec![0u8; 60];
     req[0] = 2; // versão
     req[1] = 1; // MAP (pedido)
@@ -66,7 +67,7 @@ async fn pcp_map(gw: SocketAddr, client: IpAddr, port: u16, lifetime: u32) -> Op
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
     req[24..36].copy_from_slice(&nonce);
-    req[36] = UDP;
+    req[36] = proto;
     req[40..42].copy_from_slice(&port.to_be_bytes());
     req[42..44].copy_from_slice(&port.to_be_bytes()); // pede a mesma porta lá fora
     let any = if client.is_ipv4() { Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets() } else { [0u8; 16] };
@@ -82,15 +83,16 @@ async fn pcp_map(gw: SocketAddr, client: IpAddr, port: u16, lifetime: u32) -> Op
     Some((ip, ext_port))
 }
 
-/// NAT-PMP (só IPv4): mapeamento UDP e o IP externo.
-async fn natpmp_map(gw: Ipv4Addr, local: Ipv4Addr, port: u16, lifetime: u32) -> Option<(IpAddr, u16)> {
+/// NAT-PMP (só IPv4): mapeamento UDP ou TCP e o IP externo.
+async fn natpmp_map(gw: Ipv4Addr, local: Ipv4Addr, proto: u8, port: u16, lifetime: u32) -> Option<(IpAddr, u16)> {
     let to = SocketAddr::new(IpAddr::V4(gw), PORT);
-    let mut req = vec![0u8, 1, 0, 0];
+    let op = if proto == TCP { 2 } else { 1 };
+    let mut req = vec![0u8, op, 0, 0];
     req.extend_from_slice(&port.to_be_bytes());
     req.extend_from_slice(&port.to_be_bytes());
     req.extend_from_slice(&lifetime.to_be_bytes());
     let r = ask(to, IpAddr::V4(local), &req).await?;
-    if r.len() < 16 || r[0] != 0 || r[1] != 129 || r[2..4] != [0, 0] {
+    if r.len() < 16 || r[0] != 0 || r[1] != 128 + op || r[2..4] != [0, 0] {
         return None;
     }
     let ext_port = u16::from_be_bytes([r[10], r[11]]);
@@ -101,12 +103,12 @@ async fn natpmp_map(gw: Ipv4Addr, local: Ipv4Addr, port: u16, lifetime: u32) -> 
     Some((IpAddr::V4(Ipv4Addr::new(r[8], r[9], r[10], r[11])), ext_port))
 }
 
-/// Abre `port` (UDP) no IPv4 pelo PCP ou, se o roteador não falar PCP, pelo NAT-PMP.
-pub async fn map_v4(lan: &Lan, local: Ipv4Addr, port: u16, lifetime: u32) -> Option<(Ipv4Addr, u16)> {
+/// Abre `port` (`proto`: UDP ou TCP) no IPv4 pelo PCP ou, se o roteador não falar PCP, pelo NAT-PMP.
+pub async fn map_v4(lan: &Lan, local: Ipv4Addr, proto: u8, port: u16, lifetime: u32) -> Option<(Ipv4Addr, u16)> {
     let gw = lan.gw4?;
-    let r = match pcp_map(SocketAddr::new(IpAddr::V4(gw), PORT), IpAddr::V4(local), port, lifetime).await {
+    let r = match pcp_map(SocketAddr::new(IpAddr::V4(gw), PORT), IpAddr::V4(local), proto, port, lifetime).await {
         Some(r) => Some(r),
-        None => natpmp_map(gw, local, port, lifetime).await,
+        None => natpmp_map(gw, local, proto, port, lifetime).await,
     };
     match r {
         Some((IpAddr::V4(ip), p)) => Some((ip, p)),
@@ -114,12 +116,12 @@ pub async fn map_v4(lan: &Lan, local: Ipv4Addr, port: u16, lifetime: u32) -> Opt
     }
 }
 
-/// Abre a janela do firewall de IPv6 do roteador para `port` (UDP) deste PC.
-pub async fn pinhole_v6(lan: &Lan, port: u16, lifetime: u32) -> bool {
+/// Abre a janela do firewall de IPv6 do roteador para `port` (`proto`: UDP ou TCP) deste PC.
+pub async fn pinhole_v6(lan: &Lan, proto: u8, port: u16, lifetime: u32) -> bool {
     let (Some((gw, scope)), Some(ip6)) = (lan.gw6, lan.ip6) else { return false };
     let scope = if gw.segments()[0] & 0xffc0 == 0xfe80 { scope } else { 0 };
     let to = SocketAddr::V6(SocketAddrV6::new(gw, PORT, 0, scope));
-    pcp_map(to, IpAddr::V6(ip6), port, lifetime).await.is_some()
+    pcp_map(to, IpAddr::V6(ip6), proto, port, lifetime).await.is_some()
 }
 
 #[cfg(test)]
@@ -145,7 +147,7 @@ mod tests {
                 r[44..60].copy_from_slice(&Ipv4Addr::new(203, 0, 113, 5).to_ipv6_mapped().octets());
                 srv.send_to(&r, from).await.unwrap();
             });
-            let got = pcp_map(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT), IpAddr::V4(Ipv4Addr::LOCALHOST), 40000, 60).await;
+            let got = pcp_map(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT), IpAddr::V4(Ipv4Addr::LOCALHOST), UDP, 40000, 60).await;
             assert_eq!(got, Some((IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 40123)));
         });
     }
@@ -163,14 +165,14 @@ mod tests {
                 None => return println!("sem IPv4"),
             };
             let port = 45000 + rand::random::<u16>() % 1000;
-            match map_v4(&l, local, port, 60).await {
+            match map_v4(&l, local, UDP, port, 60).await {
                 Some((ip, p)) => {
                     println!("PCP/NAT-PMP IPv4: {ip}:{p} -> {local}:{port}");
-                    let _ = map_v4(&l, local, port, 0).await;
+                    let _ = map_v4(&l, local, UDP, port, 0).await;
                 }
                 None => println!("PCP/NAT-PMP IPv4: o roteador não respondeu"),
             }
-            println!("janela IPv6: {}", pinhole_v6(&l, port, 60).await);
+            println!("janela IPv6: {}", pinhole_v6(&l, UDP, port, 60).await);
         });
     }
 }
