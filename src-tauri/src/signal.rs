@@ -99,11 +99,11 @@ mod tests {
         println!("relays no ar: anfitrião {}, convidado {}", host.online.load(Ordering::SeqCst), guest.online.load(Ordering::SeqCst));
 
         let t = std::time::Instant::now();
-        guest.publish(&keys.requests(), &keys.seal(&JoinReq { id: id.clone(), name: "Ana".into(), sdp: "x".repeat(9000), av: String::new(), proof: String::new() }));
+        guest.publish(&keys.requests(), &keys.seal(&JoinReq { id: id.clone(), name: "Ana".into(), sdp: "x".repeat(9000), av: String::new(), proof: String::new(), score: 0 }));
         let got = tokio::time::timeout(Duration::from_secs(10), host_rx.recv()).await.expect("pedido não chegou").unwrap();
         let req: JoinReq = keys.open(&got).expect("pedido não abriu");
         assert_eq!(req.name, "Ana");
-        host.publish(&keys.answer(&req.id), &keys.seal(&JoinRes { ok: true, sdp: "resposta".into(), why: String::new() }));
+        host.publish(&keys.answer(&req.id), &keys.seal(&JoinRes { ok: true, sdp: "resposta".into(), why: String::new(), swap: None }));
         let got = tokio::time::timeout(Duration::from_secs(10), guest_rx.recv()).await.expect("resposta não chegou").unwrap();
         let res: JoinRes = keys.open(&got).unwrap();
         assert!(res.ok && res.sdp == "resposta");

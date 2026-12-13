@@ -112,6 +112,11 @@ pub struct JoinReq {
     /// porque está presa à oferta (impressão digital DTLS) deste pedido.
     #[serde(default)]
     pub proof: String,
+    /// Nota da rede de quem pede (0 a 3, do teste de rede; 3 = recebe conexões). Versões antigas
+    /// e a versão web não mandam: vale 0. O anfitrião usa para passar a sala a quem tem a rede
+    /// aberta quando a dele não recebe conexões.
+    #[serde(default)]
+    pub score: u8,
 }
 
 pub fn proof(uid: &str, id: &str, sdp: &str) -> String {
@@ -131,6 +136,19 @@ pub struct JoinRes {
     pub sdp: String,
     #[serde(default)]
     pub why: String,
+    /// Troca de anfitrião antes da primeira conexão: a rede do anfitrião não recebe conexões e a
+    /// de quem pediu recebe. Quem pediu abre a sala (mesmo código) e o anfitrião entra nela.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<Swap>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Swap {
+    /// nome da sala
+    pub name: String,
+    /// senha de uma vez só: o anfitrião antigo prova com ela (como `proof`) que é ele voltando,
+    /// e entra sem precisar de aprovação. Não serve para mais nada e vence em 2 minutos.
+    pub token: String,
 }
 
 pub fn new_id() -> String {
@@ -165,7 +183,7 @@ mod tests {
     #[test]
     fn seal_open_and_wrong_code() {
         let k = Keys::from_code("K7QM-2XPD-9RTA").unwrap();
-        let req = JoinReq { id: new_id(), name: "Ana".into(), sdp: "v=0 offer".repeat(200), av: String::new(), proof: String::new() };
+        let req = JoinReq { id: new_id(), name: "Ana".into(), sdp: "v=0 offer".repeat(200), av: String::new(), proof: String::new(), score: 3 };
         let sealed = k.seal(&req);
         let back: JoinReq = k.open(&sealed).unwrap();
         assert_eq!(back.sdp, req.sdp);
@@ -175,5 +193,17 @@ mod tests {
         let mut bad = sealed.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(k.open::<JoinReq>(&bad).is_none(), "mensagem adulterada não abre");
+    }
+
+    /// Versões antigas (e a web) não mandam `score` nem entendem `swap`: as mensagens continuam valendo.
+    #[test]
+    fn compat_score_and_swap() {
+        let old: JoinReq = serde_json::from_str(r#"{"id":"a1","name":"Ana","sdp":"v=0","av":"","proof":""}"#).unwrap();
+        assert_eq!(old.score, 0);
+        let plain = serde_json::to_string(&JoinRes { ok: true, sdp: "v=0".into(), why: String::new(), swap: None }).unwrap();
+        assert!(!plain.contains("swap"), "resposta normal fica igual à antiga: {plain}");
+        let res = JoinRes { ok: true, sdp: String::new(), why: String::new(), swap: Some(Swap { name: "Jogatina".into(), token: "ab".repeat(16) }) };
+        let back: JoinRes = serde_json::from_str(&serde_json::to_string(&res).unwrap()).unwrap();
+        assert_eq!(back.swap.unwrap().token, "ab".repeat(16));
     }
 }

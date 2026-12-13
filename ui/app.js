@@ -381,15 +381,34 @@ function forgetReq(id) {
   document.querySelectorAll('.reqcard').forEach(el => { if (el.dataset.id === id) el.remove(); });
   renderReqs();
 }
+// A rede deste PC não recebe conexões (teste de rede: nota 0 ou 1) e a de quem pediu recebe (3)?
+// Então ninguém conseguiria entrar aqui: a sala passa para quem pediu antes da primeira conexão.
+function shouldSwap(r) {
+  return !WEB && !!S.net && S.netScore <= 1 && (r.score | 0) >= 3 && S.peers.size === 0 && S.role === 'host' && !S.handover;
+}
+async function swapTo(r) {
+  const code = S.room.code, saved = curSaved();
+  let token;
+  try { token = await invoke('swap_request', { id: r.id }); } catch (err) { forgetReq(r.id); return toast(String(err)); }
+  forgetReq(r.id);
+  // Guardado para mandar ao novo anfitrião, pelo canal cifrado, depois de entrar: quem já foi aceito
+  // nesta sala continua entrando direto.
+  S.handover = { token, name: S.room.name, members: saved ? saved.members.slice() : [], at: Date.now() };
+  if (saved) { saved.role = 'guest'; saveRooms(); }
+  toast(`Sua rede não recebe conexões. ${r.name} vai abrir a sala e você entra como convidado…`, 6000);
+  leave(true);
+  setTimeout(() => { if (S.role) return; openModal('join'); $('jCode').value = code; guestStart(); }, 1800);
+}
 async function answerReq(id, yes, btn) {
   const r = S.reqs.get(id); if (!r) return;
   if (!yes) { invoke('deny_request', { id }).catch(() => {}); return forgetReq(id); }
   if (r.busy) return;
+  if (shouldSwap(r)) return swapTo(r);
   r.busy = true;
   if (btn) { btn.disabled = true; btn.textContent = 'Conectando…'; }
   try {
     const who = await invoke('approve_request', { id });
-    S.peers.set(who, { state: 'connecting', live: false, open: false, q: Promise.resolve(), uid: r.uid, av: r.av });
+    S.peers.set(who, { state: 'connecting', live: false, open: false, q: Promise.resolve(), uid: r.uid, av: r.av, handover: !!r.handover });
     if (okAv(r.av)) S.avs.set(who, r.av);
     renderPeers();
   } catch (err) { toast(String(err)); }
@@ -406,6 +425,12 @@ $('reqs').onclick = onReqClick; $('reqList').onclick = onReqClick;
 listen('join-request', async ({ payload: r }) => {
   if (S.role !== 'host' || S.reqs.has(r.id)) return;
   r.av = okAv(r.av); r.uid = ''; S.reqs.set(r.id, r);
+  // Quem me passou a sala (a rede dele não recebe conexões) voltando como convidado: prova com a
+  // senha de uma vez só que veio na troca e entra sem pedir.
+  if (r.proof && S.swapIn && Date.now() < S.swapIn.until) {
+    const hit = await invoke('check_proof', { id: r.id, uids: [S.swapIn.token] }).catch(() => null);
+    if (hit) { S.swapIn = null; r.handover = true; toast(`${r.name} entrou na sala`); return answerReq(r.id, true); }
+  }
   // Já foi aceito antes nesta sala? O pedido traz só uma prova presa a esta oferta; quem confere
   // é o Rust, contra os identificadores guardados (que nunca passam pelo relay).
   const saved = curSaved();
@@ -478,6 +503,18 @@ listen('ctl-msg', ({ payload: [id, text] }) => {
   // O identificador do PC chega só por aqui (canal cifrado de ponta a ponta), nunca pelo relay.
   if ((m.t === 'hi' || m.t === 'net') && Number.isInteger(m.score)) { const s = Math.max(0, Math.min(3, m.score)); if (s !== p.score) { p.score = s; pushRoster(); } }
   if (m.t === 'hi' && /^[0-9a-f]{32}$/.test(m.uid || '') && !p.uid) { p.uid = m.uid; if (p.state === 'connected') { rememberMember(p.uid, id, S.avs.get(id) || p.av); pushRoster(); } }
+  // Quem me passou a sala manda a lista de quem já tinha sido aceito nela (só ele pode, e uma vez).
+  if (m.t === 'handover' && p.handover && Array.isArray(m.members)) {
+    p.handover = false;
+    const r = curSaved();
+    if (r) {
+      for (const x of m.members.slice(0, 48)) {
+        if (!x || !/^[0-9a-f]{32}$/.test(x.uid) || x.uid === myUid || r.members.some(y => y.uid === x.uid)) continue;
+        r.members.push({ uid: x.uid, name: String(x.name || '').slice(0, 32), av: okAv(x.av) });
+      }
+      saveRooms();
+    }
+  }
   if (m.t === 'live') { p.live = !!m.on; if (!p.live) stopPull(id); pushRoster(); }
   if (m.t === 'bye') dropPeer(id, 'saiu');
   if (m.t === 'av') { const av = okAv(m.av); S.avs.set(id, av); rememberMember(p.uid, id, av); broadcast({ t: 'av', id, av }, id); renderPeers(); labelTiles(); }
@@ -513,6 +550,8 @@ function onHostMsg(text) {
   let m; try { m = JSON.parse(text); } catch { return; }
   if (m.t === 'hello') {
     S.me = String(m.you); S.room = { name: String(m.room || 'Sala').slice(0, 40), code: S.joinCode }; rememberRoom(S.joinCode, S.room.name, 'guest'); render();
+    // Entrei na sala que eu mesmo passei adiante: entrego ao novo anfitrião quem já tinha sido aceito.
+    if (S.handover) { sendHost({ t: 'handover', members: S.handover.members }); S.handover = null; }
     if (S.sharing) sendHost({ t: 'live', on: true }); // voltei transmitindo (queda ou troca de anfitrião)
   }
   if (m.t === 'roster' && Array.isArray(m.members)) S.members = m.members.slice(0, 48).map(x => ({ id: String(x.id), name: String(x.name), host: !!x.host, live: !!x.live && !x.off, off: !!x.off, heir: !!x.heir }));
@@ -920,7 +959,20 @@ async function guestStart() {
     $('jStatus').textContent = p.online ? `${relays} ${saved ? `Chamando ${saved.name}…` : 'Aguardando o anfitrião aceitar…'} (${p.secs} s)${late}` : relays;
   };
   try {
-    const sdp = await invoke('join_room', { code, name, av: myAv, uid: myUid, offerSdp: pc.localDescription.sdp });
+    // Voltando para a sala que eu passei adiante: a prova vai com a senha da troca.
+    const ho = S.handover && Date.now() - S.handover.at < 110000 ? S.handover : null;
+    const res = await invoke('join_room', { code, name, av: myAv, uid: ho ? ho.token : myUid, offerSdp: pc.localDescription.sdp, score: S.netScore });
+    if (res && typeof res === 'object' && res.swap) {
+      // A rede do anfitrião não recebe conexões e a minha recebe: eu abro a sala e ele entra.
+      pc.close(); if (S.guestPc === pc) S.guestPc = S.guestDc = S.hostMs = null;
+      const roomName = String(res.swap.name || '').slice(0, 40) || 'Sala';
+      S.swapIn = { token: String(res.swap.token), until: Date.now() + 120000 };
+      closeModal();
+      await openRoom(roomName, normCode(code));
+      if (S.role === 'host') toast('A rede de quem criou a sala não recebe conexões, então ela passou para você. Agora você é o anfitrião.', 7000);
+      return;
+    }
+    const sdp = String(res);
     await pc.setRemoteDescription({ type: 'answer', sdp });
     S.joinCode = normCode(code);
     S.room = { name: (roomByCode(S.joinCode) || {}).name || '', code: S.joinCode };
