@@ -13,9 +13,12 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Se o caminho pela GPU falhou nesta sessão, a captura passa a mandar pixels pela CPU.
 pub static BROKEN: AtomicBool = AtomicBool::new(false);
+/// Modo de compatibilidade escolhido pela pessoa: a conversão vai pela CPU (para PCs em que o
+/// caminho todo na placa deixa a tela com defeito).
+pub static COMPAT: AtomicBool = AtomicBool::new(false);
 
 pub fn disabled() -> bool {
-    BROKEN.load(Ordering::SeqCst) || std::env::var_os("LUME_CPU").is_some()
+    BROKEN.load(Ordering::SeqCst) || COMPAT.load(Ordering::SeqCst) || std::env::var_os("LUME_CPU").is_some()
 }
 
 /// Textura de um quadro capturado (cópia própria, a da captura volta logo para o Windows).

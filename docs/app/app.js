@@ -1095,6 +1095,21 @@ $('autoSeg').onclick = e => {
 setInterval(adapt, 2000);
 paintRate();
 
+// ---------- modo de compatibilidade da placa de vídeo ----------
+// Para PCs em que transmitir deixa a tela chuviscada ou o app pesado (ver win.rs).
+S.compat = false;
+function paintCompat() { $('compatSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', (b.dataset.v === '1') === S.compat)); }
+if (WEB) { if ($('compatRow')) $('compatRow').hidden = true; }
+else invoke('get_compat').then(on => { S.compat = !!on; paintCompat(); }).catch(() => {});
+if ($('compatSeg')) $('compatSeg').onclick = async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const on = b.dataset.v === '1'; if (on === S.compat) return;
+  try { await invoke('set_compat', { on }); } catch (err) { return toast(String(err)); }
+  S.compat = on; paintCompat();
+  toast(on ? 'Modo compatível ligado. Vale na próxima vez que você transmitir; feche e abra o Lume para valer por completo.'
+    : 'Modo normal. Vale na próxima vez que você transmitir; feche e abra o Lume para valer por completo.', 7000);
+};
+
 // ---------- sair ----------
 // keepShare: saída por queda ou troca de anfitrião, em que a pessoa volta sozinha para a sala.
 // A transmissão dela continua; quem assiste reconecta quando ela voltar.
