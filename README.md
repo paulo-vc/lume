@@ -1,7 +1,7 @@
 # Lume
 
 Compartilhamento de tela entre amigos, direto de PC para PC. Um único `.exe` portátil, sem conta,
-sem instalação e sem servidor próprio. Só entra na sala quem tem o código e foi aceito.
+sem instalação e sem servidor próprio. Só entra na sala quem tem o código.
 
 ## O que faz
 
@@ -12,8 +12,8 @@ sem instalação e sem servidor próprio. Só entra na sala quem tem o código e
 - **Áudio por programa:** só o som da janela escolhida, o PC inteiro menos a call (Discord, Teams…)
   para ninguém ouvir a própria voz de volta, ou o PC inteiro.
 - **Leve:** a imagem vai da captura ao encoder sem sair da placa de vídeo.
-- **Salas salvas:** ficam na barra lateral. Um clique reabre a sala com o mesmo código, e quem você
-  já aceitou entra direto. Quem não está na sala aparece apagado em "Fora da sala".
+- **Salas salvas:** ficam na barra lateral. Um clique reabre a sala com o mesmo código, e quem
+  tem o código entra direto. Quem não está na sala aparece apagado em "Fora da sala".
 - **Reconecta sozinho** se a conexão cair.
 - **A sala continua sem o anfitrião:** se quem criou a sala sai ou cai, quem está há mais tempo
   assume com o mesmo código, e os outros reconectam nele sozinhos.
@@ -30,8 +30,10 @@ sem instalação e sem servidor próprio. Só entra na sala quem tem o código e
 ## Entrar numa sala
 
 1. Quem cria a sala manda o **código** (ex.: `K7QM-2XPD-9RTA`).
-2. O convidado digita o código e clica em **Entrar**.
-3. Na primeira vez, quem criou a sala clica em **Aceitar**. Nas próximas, a pessoa entra direto.
+2. O convidado digita o código, clica em **Entrar** e já está na sala.
+
+Qualquer pessoa com o código entra. Se ele vazar, ou se você remover alguém e não quiser que volte,
+use **Convidar > Trocar código**: o antigo para de funcionar e quem já está dentro continua.
 
 ## Como funciona
 
@@ -49,7 +51,7 @@ sem instalação e sem servidor próprio. Só entra na sala quem tem o código e
   ver a tela de outro convidado, abre-se uma conexão direta entre os dois; a negociação passa pelo
   canal de controle.
 - **Troca de anfitrião:** o anfitrião manda ao herdeiro (quem está há mais tempo), só pelo canal
-  cifrado, a lista de quem já foi aceito. Se o anfitrião sai, avisa quem assume; se cai sem avisar,
+  cifrado, a lista de quem já passou pela sala. Se o anfitrião sai, avisa quem assume; se cai sem avisar,
   o herdeiro primeiro tenta voltar a ele e só assume se ninguém responder.
 - **Versão web:** `web/lume-web.js` faz no navegador o mesmo que o Rust (scrypt, ChaCha20-Poly1305,
   MQTT por WebSocket) e a interface é a mesma do app. `node web/build.js` monta `docs/app/`.
@@ -85,13 +87,13 @@ sem instalação e sem servidor próprio. Só entra na sala quem tem o código e
   dele saem, por scrypt (2^15, r=8), o endereço do encontro e a chave ChaCha20-Poly1305 que cifra e
   autentica o pedido de entrada e a resposta. O scrypt custa ~0,1 s e 32 MB por tentativa, então
   testar códigos às cegas (mesmo vendo os endereços no relay público) fica fora de alcance. Uma letra
-  trocada dá outro endereço e outra chave. Mesmo com o código, cada pessoa é aceita na primeira vez.
+  trocada dá outro endereço e outra chave. O código é a única barreira: quem o tem entra.
 - **Vídeo, áudio e mensagens da sala:** WebRTC cifrado (DTLS-SRTP). As impressões digitais DTLS
   viajam dentro da mensagem cifrada pelo código, então ninguém no meio consegue se passar por um dos lados.
-- **Entrada direta de quem já foi aceito:** cada PC tem um identificador aleatório guardado só nele.
+- **Reconhecer quem volta:** cada PC tem um identificador aleatório guardado só nele.
   Ele só viaja pelo canal cifrado de ponta a ponta, depois de conectar; nunca pelo relay. O pedido de
   entrada leva apenas uma prova (HMAC do identificador sobre este pedido e esta oferta), que não serve
-  para outro pedido. Assim, nem quem tem o código consegue se passar por outra pessoa.
+  para outro pedido. Serve para a lista da sala e a reconexão, não para liberar a entrada.
 - **Interface:** política de conteúdo (CSP) que só permite os arquivos do próprio app; nomes e fotos
   vindos de outras pessoas são tratados como texto ou imagem embutida validada.
 - **Nada é coletado.** A única consulta externa além dos relays e do STUN é a página pública de

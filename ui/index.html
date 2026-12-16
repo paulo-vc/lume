@@ -48,7 +48,7 @@
       <div class="hero">
         <div class="big"><svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true"><g stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 4v16M4 12h16M6.3 6.3l11.4 11.4M17.7 6.3 6.3 17.7"/></g></svg></div>
         <h2>Compartilhe sua tela, direto entre PCs</h2>
-        <p>Sem conta, sem servidor, sem instalação. Só entra quem tem o código e você aceita. As salas ficam salvas aqui do lado para você voltar quando quiser.</p>
+        <p>Sem conta, sem servidor, sem instalação. Só entra quem tem o código da sala. As salas ficam salvas aqui do lado para você voltar quando quiser.</p>
         <div class="row2"><button class="btn pri" data-open="new">Criar sala</button><button class="btn ghost" data-open="join">Tenho um código</button></div>
       </div>
     </div>
@@ -80,10 +80,8 @@
         </section>
 
         <section class="card grow">
-          <h3 class="guestOnly"><span>Pessoas</span><span class="mute" id="gCount"></span></h3>
-          <div class="tabs"><button id="tabPeers" class="on">Pessoas <span class="n" id="pCount">0</span></button><button id="tabReqs" class="hostOnly">Pedidos <span class="n" id="rCount">0</span></button></div>
+          <h3><span>Pessoas</span><span class="mute" id="gCount"></span></h3>
           <div id="peers" class="list"></div>
-          <div id="reqList" class="list" hidden></div>
         </section>
       </div>
     </div>
@@ -91,7 +89,6 @@
 </div>
 
 <div class="modal" id="modal"><div class="sheet" id="sheet"></div></div>
-<div class="reqs" id="reqs"></div>
 <div class="toast" id="toast"></div>
 
 <script src="app.js"></script>

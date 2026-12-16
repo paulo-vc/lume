@@ -19,7 +19,8 @@ const S = {
   peers: new Map(),      // anfitrião: id -> {state, live, open, av, q}
   members: [],           // convidado: lista que o anfitrião manda [{id, name, host, live}]
   avs: new Map(),        // id -> foto
-  reqs: new Map(),       // anfitrião: pedidos pendentes id -> {id, name, av}
+  joining: 0,            // anfitrião: entradas sendo respondidas agora
+  swapping: false,       // anfitrião: passando a sala para quem está entrando
   streams: new Map(),    // telas na grade: id -> {pc, ms, el, ...}
   failed: new Map(),     // id -> quando a conexão com essa tela falhou (para tentar de novo depois)
   focus: null,
@@ -90,7 +91,7 @@ function tuneReceiver(r) { if ('jitterBufferTarget' in r) r.jitterBufferTarget =
 
 // ---------- perfil (nome e foto ficam só neste PC) ----------
 let myAv = '';
-// Id fixo deste PC: o anfitrião reconhece quem já convidou e deixa entrar de novo sem perguntar.
+// Id fixo deste PC: o anfitrião reconhece quem está voltando (e não cria um "Nome (2)").
 let myUid = '';
 try { myUid = localStorage.getItem('sl.uid') || ''; } catch {}
 if (!/^[0-9a-f]{32}$/.test(myUid)) { myUid = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join(''); try { localStorage.setItem('sl.uid', myUid); } catch {} }
@@ -141,7 +142,7 @@ async function openRoom(name, code) {
   S.role = 'host'; S.me = HOST; S.avs.set(HOST, myAv);
   rememberRoom(S.room.code, S.room.name, 'host');
   render();
-  if (!code) openModal('invite'); else toast('Sala aberta. Quem você já convidou pode entrar com o mesmo código.', 3500);
+  if (!code) openModal('invite'); else toast('Sala aberta. Quem tem o código já pode entrar.', 3500);
 }
 try {
   $('meName').value = localStorage.getItem('sl.name') || '';
@@ -192,7 +193,7 @@ function roster() {
   return S.role === 'guest' ? S.members : [];
 }
 function nameOf(id) { if (id === SELF || id === S.me) return 'Você'; const m = roster().find(m => m.id === id); return m ? m.name : id; }
-// Id de quem está fora da sala na lista que vai para os convidados: não expõe o uid (que libera a entrada direta).
+// Id de quem está fora da sala na lista que vai para os convidados: não expõe o uid (que identifica a pessoa).
 function offId(r, m) { return 'off:' + r.members.indexOf(m); }
 function avOf(id) {
   if (id === SELF || id === S.me) return myAv;
@@ -215,7 +216,7 @@ function render() {
   } else {
     $('title').textContent = 'Lume'; $('subtitle').textContent = 'Crie uma sala ou entre com um código';
   }
-  renderPeers(); renderReqs(); renderRooms();
+  renderPeers(); renderRooms();
 }
 
 const STATE_PT = { connecting: 'conectando', new: 'conectando', disconnected: 'instável', failed: 'falhou', closed: 'saiu' };
@@ -232,19 +233,23 @@ function renderPeers() {
     return `<div class="peer${m.off ? ' off' : ''}"><div class="av">${avInner(m.name, avOf(m.id))}</div><span class="pn">${esc(m.name)}${mine ? ' <i>(você)</i>' : ''}</span>${tag}${act}</div>`;
   };
   $('peers').innerHTML = on.map(row).join('') + (off.length ? '<div class="sep">Fora da sala</div>' + off.map(row).join('') : '');
-  $('pCount').textContent = $('gCount').textContent = `${on.length} / ${MAX_MEMBERS}`;
+  $('gCount').textContent = `${on.length} / ${MAX_MEMBERS}`;
 }
 
-// Anfitrião remove alguém da sala (libera a vaga; a pessoa precisa pedir para entrar de novo).
+// Anfitrião remove alguém da sala (libera a vaga). Quem tem o código pode voltar: para impedir, é
+// preciso trocar o código.
 $('peers').onclick = e => {
   const b = e.target.closest('[data-kick]'); if (!b) return;
   const id = b.dataset.kick;
   if (id.startsWith('off:')) { const r = curSaved(); if (r) { r.members = r.members.filter(m => offId(r, m) !== id); saveRooms(); pushRoster(); } return; }
-  // Remover tira da sala e da lista de convidados (precisa pedir de novo para entrar).
+  // Remover tira da sala e da lista de quem já passou por ela.
   const p = S.peers.get(id), r = curSaved();
   if (p && r && p.uid) { r.members = r.members.filter(m => m.uid !== p.uid); saveRooms(); }
   sendPeer(id, { t: 'kick' });
-  setTimeout(() => dropPeer(id, 'foi removido da sala'), 300); // dá tempo do aviso chegar
+  setTimeout(() => {
+    dropPeer(id);
+    toast(`${id} saiu da sala. Para essa pessoa não voltar, troque o código em Convidar.`, 6000);
+  }, 300); // dá tempo do aviso chegar
 };
 function dropPeer(id, why) {
   if (!S.peers.delete(id)) return Promise.resolve();
@@ -257,14 +262,6 @@ function dropPeer(id, why) {
   return done;
 }
 
-// ---------- abas Participantes / Pedidos ----------
-function showTab(reqs) {
-  $('tabPeers').classList.toggle('on', !reqs); $('tabReqs').classList.toggle('on', reqs);
-  $('peers').hidden = reqs; $('reqList').hidden = !reqs;
-}
-$('tabPeers').onclick = () => showTab(false);
-$('tabReqs').onclick = () => showTab(true);
-
 // ---------- modais ----------
 const modal = $('modal'), sheet = $('sheet');
 modal.onclick = e => { if (e.target === modal) closeModal(); };
@@ -275,7 +272,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal()
 function openModal(kind) {
   if (kind === 'new') {
     if (S.role) return toast('Saia da sala atual primeiro');
-    sheet.innerHTML = `<h2>Nova sala</h2><p>Você será o anfitrião. A sala fica salva na barra lateral: depois é só clicar nela para abrir de novo, com o mesmo código, e quem você já aceitou entra direto.</p>
+    sheet.innerHTML = `<h2>Nova sala</h2><p>Você será o anfitrião. A sala fica salva na barra lateral: depois é só clicar nela para abrir de novo, com o mesmo código. Quem tiver o código entra direto.</p>
       <label>Nome da sala</label><input class="field" id="fRoom" value="Sala de ${esc(myName())}" maxlength="40">
       <div class="act"><button class="btn ghost" id="x">Cancelar</button><button class="btn pri" id="ok">Criar sala</button></div>`;
     $('x').onclick = closeModal;
@@ -284,18 +281,18 @@ function openModal(kind) {
   }
   if (kind === 'invite') {
     if (S.role !== 'host') return;
-    sheet.innerHTML = `<h2>Código da sala</h2><p>Mande este código para quem você quer convidar. A pessoa digita no Lume dela e você clica em Aceitar só na primeira vez; depois ela entra direto sempre que a sala estiver aberta.</p>
+    sheet.innerHTML = `<h2>Código da sala</h2><p>Mande este código para quem você quer convidar. A pessoa digita no Lume dela e entra direto sempre que a sala estiver aberta. Qualquer um com o código entra; se ele vazar, troque.</p>
       <div class="bigcode" id="inv">${esc(S.room.code)}</div>
       <div class="mute" id="relay" style="text-align:center;font-size:12px;margin-top:8px"></div>
       <div class="mute" id="netst" style="text-align:center;font-size:12px;margin-top:4px;line-height:1.45"></div>
       <div class="act"><button class="btn ghost" id="rot" title="O código antigo para de funcionar para todos">Trocar código</button><button class="btn ghost" id="x">Fechar</button><button class="btn pri" id="cp">Copiar código</button></div>`;
     $('x').onclick = closeModal;
     $('cp').onclick = () => copy(S.room.code);
-    $('rot').onclick = async () => { const old = curSaved(); S.room = await invoke('new_code'); if (old) { old.code = S.room.code; saveRooms(); } S.reqs.clear(); $('reqs').innerHTML = ''; render(); openModal('invite'); toast('O código antigo parou de funcionar'); };
+    $('rot').onclick = async () => { const old = curSaved(); S.room = await invoke('new_code'); if (old) { old.code = S.room.code; saveRooms(); } render(); openModal('invite'); toast('O código antigo parou de funcionar'); };
     const check = async () => {
       if (!$('relay')) return;
       const n = await invoke('relays_online').catch(() => 0);
-      $('relay').textContent = n ? '● Sala aberta para pedidos de entrada' : 'Conectando aos servidores de encontro…';
+      $('relay').textContent = n ? '● Sala aberta: quem tem o código já pode entrar' : 'Conectando aos servidores de encontro…';
       $('relay').style.color = n ? 'var(--good)' : '';
       if (!n) setTimeout(check, 1000);
     };
@@ -367,96 +364,60 @@ async function openNetTest() {
     + row(d.nat === 'fechada' ? false : d.nat === 'sem_internet' ? false : true, 'Tipo de NAT', d.nat === 'fechada' ? 'Simétrico: a porta de saída muda para cada destino, o que dificulta a conexão direta' : d.nat === 'sem_internet' ? 'Não foi possível medir' : 'Comum: a conexão direta costuma funcionar');
 }
 
-// ---------- pedidos de entrada (anfitrião) ----------
-// Cada pedido aparece como aviso no canto e fica na aba Pedidos até ser aceito, recusado ou a pessoa desistir.
-function renderReqs() {
-  const n = S.reqs.size;
-  $('rCount').textContent = n; $('rCount').classList.toggle('hot', n > 0);
-  $('reqList').innerHTML = n ? [...S.reqs.values()].map(r => `<div class="peer reqrow" data-id="${esc(r.id)}"><div class="av">${avInner(r.name, r.av)}</div><span class="pn">${esc(r.name)}</span>
-    <button class="btn ghost sm" data-a="no">Recusar</button><button class="btn pri sm" data-a="yes">Aceitar</button></div>`).join('')
-    : '<div class="mute" style="padding:8px 0">Nenhum pedido pendente. Quem digitar o código da sala aparece aqui.</div>';
-}
-function forgetReq(id) {
-  S.reqs.delete(id);
-  document.querySelectorAll('.reqcard').forEach(el => { if (el.dataset.id === id) el.remove(); });
-  renderReqs();
-}
+// ---------- entrada na sala (anfitrião) ----------
+// Ter o código basta: quem pede para entrar é respondido na hora, sem ninguém clicar em nada.
 // A rede deste PC não recebe conexões (teste de rede: nota 0 ou 1) e a de quem pediu recebe (3)?
 // Então ninguém conseguiria entrar aqui: a sala passa para quem pediu antes da primeira conexão.
 function shouldSwap(r) {
-  return !WEB && !!S.net && S.netScore <= 1 && (r.score | 0) >= 3 && S.peers.size === 0 && S.role === 'host' && !S.handover;
+  return !WEB && !!S.net && S.netScore <= 1 && (r.score | 0) >= 3 && S.peers.size === 0 && S.joining === 0 && S.role === 'host' && !S.handover;
 }
 async function swapTo(r) {
   const code = S.room.code, saved = curSaved();
   let token;
-  try { token = await invoke('swap_request', { id: r.id }); } catch (err) { forgetReq(r.id); return toast(String(err)); }
-  forgetReq(r.id);
-  // Guardado para mandar ao novo anfitrião, pelo canal cifrado, depois de entrar: quem já foi aceito
-  // nesta sala continua entrando direto.
+  // Enquanto a sala troca de mãos, outros pedidos ficam para o novo anfitrião (eles se repetem sozinhos).
+  S.swapping = true;
+  try { token = await invoke('swap_request', { id: r.id }); } catch (err) { return toast(String(err)); } finally { S.swapping = false; }
+  // Guardado para mandar ao novo anfitrião, pelo canal cifrado, depois de entrar: quem já
+  // passou por esta sala continua na lista dela.
   S.handover = { token, name: S.room.name, members: saved ? saved.members.slice() : [], at: Date.now() };
   if (saved) { saved.role = 'guest'; saveRooms(); }
   toast(`Sua rede não recebe conexões. ${r.name} vai abrir a sala e você entra como convidado…`, 6000);
   leave(true);
   setTimeout(() => { if (S.role) return; openModal('join'); $('jCode').value = code; guestStart(); }, 1800);
 }
-async function answerReq(id, yes, btn) {
-  const r = S.reqs.get(id); if (!r) return;
-  if (!yes) { invoke('deny_request', { id }).catch(() => {}); return forgetReq(id); }
-  if (r.busy) return;
+async function admit(r) {
+  if (S.role !== 'host' || S.swapping) return;
   if (shouldSwap(r)) return swapTo(r);
-  r.busy = true;
-  if (btn) { btn.disabled = true; btn.textContent = 'Conectando…'; }
+  S.joining++;
   try {
-    const who = await invoke('approve_request', { id });
+    const who = await invoke('approve_request', { id: r.id });
+    if (S.role !== 'host') return; // a sala fechou enquanto a resposta saía
     S.peers.set(who, { state: 'connecting', live: false, open: false, q: Promise.resolve(), uid: r.uid, av: r.av, handover: !!r.handover });
     if (okAv(r.av)) S.avs.set(who, r.av);
     renderPeers();
-  } catch (err) { toast(String(err)); }
-  forgetReq(id);
+  } catch (err) { if (S.role === 'host') toast(`${r.name} tentou entrar: ${err}`, 5000); }
+  finally { S.joining--; }
 }
-function onReqClick(e) {
-  const b = e.target.closest('[data-a]'); if (!b) return;
-  const row = b.closest('[data-id]');
-  if (b.dataset.a === 'hide') return row.remove(); // só fecha o aviso; o pedido continua na aba
-  answerReq(row.dataset.id, b.dataset.a === 'yes', b);
-}
-$('reqs').onclick = onReqClick; $('reqList').onclick = onReqClick;
 
 listen('join-request', async ({ payload: r }) => {
-  if (S.role !== 'host' || S.reqs.has(r.id)) return;
-  r.av = okAv(r.av); r.uid = ''; S.reqs.set(r.id, r);
+  if (S.role !== 'host' || S.swapping) return;
+  r.av = okAv(r.av); r.uid = '';
   // Quem me passou a sala (a rede dele não recebe conexões) voltando como convidado: prova com a
-  // senha de uma vez só que veio na troca e entra sem pedir.
+  // senha de uma vez só que veio na troca. Só ele pode me entregar a lista de quem já passou por ela.
   if (r.proof && S.swapIn && Date.now() < S.swapIn.until) {
     const hit = await invoke('check_proof', { id: r.id, uids: [S.swapIn.token] }).catch(() => null);
-    if (hit) { S.swapIn = null; r.handover = true; toast(`${r.name} entrou na sala`); return answerReq(r.id, true); }
+    if (hit) { S.swapIn = null; r.handover = true; return admit(r); }
   }
-  // Já foi aceito antes nesta sala? O pedido traz só uma prova presa a esta oferta; quem confere
-  // é o Rust, contra os identificadores guardados (que nunca passam pelo relay).
+  // Já passou por esta sala? O pedido traz só uma prova presa a esta oferta; quem confere é o Rust,
+  // contra os identificadores guardados (que nunca passam pelo relay).
   const saved = curSaved();
   if (r.proof && saved && saved.members.length) {
     r.uid = (await invoke('check_proof', { id: r.id, uids: saved.members.map(m => m.uid) }).catch(() => null)) || '';
   }
-  if (r.uid) {
-    // Caiu e voltou: a conexão velha dele pode ainda constar aqui; tira antes, para não virar "Nome (2)".
-    const old = [...S.peers].filter(([, p]) => p.uid === r.uid).map(([pid]) => dropPeer(pid));
-    toast(`${r.name} voltou para a sala`);
-    return Promise.all(old).then(() => answerReq(r.id, true));
-  }
-  renderReqs();
-  const el = document.createElement('div');
-  el.className = 'reqcard'; el.dataset.id = r.id;
-  el.innerHTML = `<div class="av">${avInner(r.name, r.av)}</div><div><b>${esc(r.name)}</b><small>quer entrar na sala</small></div>
-    <button class="btn ghost sm" data-a="no">Recusar</button><button class="btn pri sm" data-a="yes">Aceitar</button><button class="kick" data-a="hide" title="Decidir depois (fica na aba Pedidos)">${ico('x', 14)}</button>`;
-  $('reqs').appendChild(el);
-  if (modal.classList.contains('show') && $('inv')) closeModal();
+  // Caiu e voltou: a conexão velha dele pode ainda constar aqui; tira antes, para não virar "Nome (2)".
+  if (r.uid) await Promise.all([...S.peers].filter(([, p]) => p.uid === r.uid).map(([pid]) => dropPeer(pid)));
+  return admit(r);
 });
-// Quem desistiu de esperar some da lista.
-setInterval(async () => {
-  if (S.role !== 'host' || !S.reqs.size) return;
-  const alive = await invoke('list_requests').catch(() => null);
-  if (alive) for (const id of [...S.reqs.keys()]) if (!alive.includes(id) && !S.reqs.get(id).busy) forgetReq(id);
-}, 3000);
 
 // ---------- recados da sala ----------
 // Anfitrião -> convidado. Os envios de cada pessoa saem em fila, na ordem.
@@ -478,8 +439,8 @@ function pushRoster() {
   if (S.role !== 'host') return;
   const heir = heirId();
   broadcast({ t: 'roster', members: roster().filter(m => m.host || m.open || m.off).map(({ id, name, host, live, off }) => ({ id, name, host: !!host, live: !!live, off: !!off, heir: id === heir })) });
-  // Só o herdeiro recebe a lista de quem já foi aceito (com os identificadores), pelo canal cifrado,
-  // para que todos voltem direto quando ele assumir. Inclui o próprio anfitrião.
+  // Só o herdeiro recebe a lista de quem já passou pela sala (com os identificadores), pelo canal cifrado,
+  // para reconhecer quem volta quando ele assumir. Inclui o próprio anfitrião.
   if (heir) {
     const r = curSaved();
     const members = [...(r ? r.members : []), { uid: myUid, name: myName(), av: myAv }].filter(m => m.uid !== S.peers.get(heir).uid);
@@ -503,7 +464,7 @@ listen('ctl-msg', ({ payload: [id, text] }) => {
   // O identificador do PC chega só por aqui (canal cifrado de ponta a ponta), nunca pelo relay.
   if ((m.t === 'hi' || m.t === 'net') && Number.isInteger(m.score)) { const s = Math.max(0, Math.min(3, m.score)); if (s !== p.score) { p.score = s; pushRoster(); } }
   if (m.t === 'hi' && /^[0-9a-f]{32}$/.test(m.uid || '') && !p.uid) { p.uid = m.uid; if (p.state === 'connected') { rememberMember(p.uid, id, S.avs.get(id) || p.av); pushRoster(); } }
-  // Quem me passou a sala manda a lista de quem já tinha sido aceito nela (só ele pode, e uma vez).
+  // Quem me passou a sala manda a lista de quem já tinha passado por ela (só ele pode, e uma vez).
   if (m.t === 'handover' && p.handover && Array.isArray(m.members)) {
     p.handover = false;
     const r = curSaved();
@@ -550,7 +511,7 @@ function onHostMsg(text) {
   let m; try { m = JSON.parse(text); } catch { return; }
   if (m.t === 'hello') {
     S.me = String(m.you); S.room = { name: String(m.room || 'Sala').slice(0, 40), code: S.joinCode }; rememberRoom(S.joinCode, S.room.name, 'guest'); render();
-    // Entrei na sala que eu mesmo passei adiante: entrego ao novo anfitrião quem já tinha sido aceito.
+    // Entrei na sala que eu mesmo passei adiante: entrego ao novo anfitrião a lista de quem já passou por ela.
     if (S.handover) { sendHost({ t: 'handover', members: S.handover.members }); S.handover = null; }
     if (S.sharing) sendHost({ t: 'live', on: true }); // voltei transmitindo (queda ou troca de anfitrião)
   }
@@ -949,14 +910,14 @@ async function guestStart() {
     return toast('Não deu para preparar a conexão: ' + String(err && err.message || err), 8000);
   }
   S.guestPc = pc; S.guestDc = dc; S.hostMs = ms;
-  const waitMsg = saved ? `Chamando ${saved.name}… Se o anfitrião ainda não abriu a sala, fica esperando.` : 'Pedido enviado. Aguardando o anfitrião aceitar…';
+  const waitMsg = saved ? `Chamando ${saved.name}… Se o anfitrião ainda não abriu a sala, fica esperando.` : 'Procurando a sala…';
   if ($('jStatus')) $('jStatus').textContent = waitMsg;
   // Versão web: mostra quantos servidores de encontro responderam e há quanto tempo está esperando.
   joinProgress = p => {
     if (!$('jStatus') || S.guestPc !== pc) return;
-    const relays = p.online ? `Pedido enviado por ${p.online} de ${p.total} servidores de encontro.` : `Conectando aos servidores de encontro… (${p.secs} s)`;
+    const relays = p.online ? `${p.online} de ${p.total} servidores de encontro respondendo.` : `Conectando aos servidores de encontro… (${p.secs} s)`;
     const late = !saved && p.online && p.secs >= 25 ? ' Ainda sem resposta: confira o código e se a sala do anfitrião está aberta.' : '';
-    $('jStatus').textContent = p.online ? `${relays} ${saved ? `Chamando ${saved.name}…` : 'Aguardando o anfitrião aceitar…'} (${p.secs} s)${late}` : relays;
+    $('jStatus').textContent = p.online ? `${relays} ${saved ? `Chamando ${saved.name}…` : 'Procurando a sala…'} (${p.secs} s)${late}` : relays;
   };
   try {
     // Voltando para a sala que eu passei adiante: a prova vai com a senha da troca.
@@ -976,7 +937,7 @@ async function guestStart() {
     await pc.setRemoteDescription({ type: 'answer', sdp });
     S.joinCode = normCode(code);
     S.room = { name: (roomByCode(S.joinCode) || {}).name || '', code: S.joinCode };
-    S.role = 'guest'; render(); closeModal(); toast('Aceito! Conectando…');
+    S.role = 'guest'; render(); closeModal(); toast('Sala encontrada. Conectando…');
   } catch (err) {
     pc.close(); if (S.guestPc === pc) S.guestPc = S.guestDc = S.hostMs = null;
     if (String(err) !== 'Cancelado') toast(String(err), 5000);
@@ -987,7 +948,7 @@ async function guestStart() {
 }
 
 // Saí da sala sem querer: se foi expulso ou a sala fechou, avisa; se a conexão caiu, volta sozinho
-// (quem já foi aceito entra direto, então o anfitrião nem precisa clicar).
+// (o código basta, então ninguém precisa clicar em nada).
 function lost() {
   const bye = S.bye, code = S.joinCode, me = S.me, pkg = S.heirPkg;
   // Quem assume: o que o anfitrião indicou ao sair ou, se ele caiu, o herdeiro da última lista.
@@ -999,7 +960,7 @@ function lost() {
   if (!code) return toast('A conexão com a sala caiu', 5000);
   if (heir && heir === me && pkg) {
     const becomeHost = () => {
-      // Eu viro o anfitrião: mesmo código, e quem já estava na sala entra de volta sem pedir.
+      // Eu viro o anfitrião: mesmo código, e quem já estava na sala volta sozinho.
       const r = rememberRoom(code, pkg.name, 'host');
       for (const m of pkg.members) if (m.uid !== myUid && !r.members.some(x => x.uid === m.uid)) r.members.push(m);
       saveRooms();
@@ -1127,11 +1088,10 @@ function leave(keepShare = false) {
   for (const id of [...S.streams.keys()]) closeStream(id);
   // O anfitrião espera o aviso "sala fechada" sair antes de derrubar as conexões.
   if (was) setTimeout(() => { if (!S.role) invoke('close_room', { keepShare: !!(keepShare && S.sharing) }).catch(() => {}); }, was === 'host' ? 400 : 0);
-  $('reqs').innerHTML = '';
-  S.peers.clear(); S.members = []; S.avs.clear(); S.reqs.clear(); S.failed.clear(); S.relayed.clear(); S.pulls.clear();
+  S.peers.clear(); S.members = []; S.avs.clear(); S.failed.clear(); S.relayed.clear(); S.pulls.clear();
   if (S.guestPc) S.guestPc.close();
   S.guestPc = S.guestDc = S.hostMs = null; S.role = null; S.room = null; S.joinCode = null; S.bye = null; S.byeHeir = null; S.heirPkg = null; S.me = null; S.focus = null;
-  showTab(false); layoutTiles(); render();
+  layoutTiles(); render();
 }
 $('leave').onclick = leave;
 

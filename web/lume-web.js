@@ -92,7 +92,7 @@
             const res = await open(k, new Uint8Array(payload));
             if (!res) return;
             if (res.ok) resolve(String(res.sdp));
-            else reject(res.why || 'O anfitrião recusou a entrada');
+            else reject(res.why || 'Não foi possível entrar na sala');
           });
           clients.push(c);
         }
@@ -183,7 +183,7 @@
   }, 1000);
 
   // ---------- anfitrião no navegador ----------
-  // O mesmo que main.rs faz no app: escuta pedidos cifrados nos relays, aceita, responde.
+  // O mesmo que main.rs faz no app: escuta pedidos cifrados nos relays e responde (ter o código basta).
   let host = null;
   const peers = new Map();   // nome -> { pc, dc } (convidados, no anfitrião)
   const viewers = new Map(); // nome -> { pc } (quem assiste a minha tela, sendo convidado)
@@ -204,6 +204,7 @@
         if (h.answered.has(req.id)) return publish(h, req.id, h.answered.get(req.id));
         const p = h.pending.get(req.id);
         if (p) { p.at = Date.now(); return; }
+        for (const [id, x] of h.pending) if (!h.accepting.has(id) && Date.now() - x.at > 15000) h.pending.delete(id);
         if (h.pending.size >= 24) return;
         req.name = String(req.name || '').trim().slice(0, 32) || 'Convidado';
         req.av = typeof req.av === 'string' && req.av.length <= 24000 && req.av.startsWith('data:image/') ? req.av : '';
@@ -270,11 +271,6 @@
       return { name: h.name, code: h.code };
     },
     relays_online: () => host ? host.clients.filter(c => c.connected).length : 0,
-    list_requests: () => {
-      if (!host) return [];
-      for (const [id, p] of host.pending) if (!host.accepting.has(id) && Date.now() - p.at > 15000) host.pending.delete(id);
-      return [...host.pending.keys()];
-    },
     check_proof: async ({ id, uids }) => {
       const p = host && host.pending.get(id);
       if (!p || !p.req.proof || p.req.proof.length !== 64) return null;
@@ -284,7 +280,7 @@
     approve_request: async ({ id }) => {
       const h = host; if (!h) throw 'Nenhuma sala aberta';
       const p = h.pending.get(id); if (!p) throw 'Esse pedido não existe mais';
-      if (h.accepting.has(id)) throw 'Esse pedido já está sendo aceito';
+      if (h.accepting.has(id)) throw 'Esse pedido já está sendo respondido';
       if (h.members.length + 1 >= MAX) { h.pending.delete(id); await answer(h, id, { ok: false, sdp: '', why: 'A sala está cheia' }); throw 'A sala está cheia. Remova alguém para liberar uma vaga.'; }
       h.accepting.add(id);
       let name = p.req.name; const base = name; let n = 2;
@@ -302,9 +298,6 @@
         await answer(h, id, { ok: false, sdp: '', why: 'O anfitrião não conseguiu abrir a conexão' });
         throw String(e);
       } finally { h.pending.delete(id); h.accepting.delete(id); }
-    },
-    deny_request: async ({ id }) => {
-      if (host && !host.accepting.has(id) && host.pending.delete(id)) await answer(host, id, { ok: false, sdp: '', why: 'O anfitrião recusou a entrada' });
     },
     ctl_send: ({ name, text }) => { const p = peers.get(name); if (!p || !p.dc || p.dc.readyState !== 'open') throw 'Essa pessoa não está conectada'; p.dc.send(text); },
     remove_peer: ({ name }) => {

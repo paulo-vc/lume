@@ -4,7 +4,7 @@
 //!   - o "endereço" do encontro (tópico) nos relays públicos, e
 //!   - a chave que cifra e autentica tudo que passa por lá (ChaCha20-Poly1305).
 //! Quem não tem o código não acha a sala nem consegue ler ou forjar mensagens, e o
-//! relay só enxerga bytes cifrados. Mesmo com o código, o anfitrião ainda aprova cada entrada.
+//! relay só enxerga bytes cifrados. Quem tem o código entra direto.
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -106,7 +106,7 @@ pub struct JoinReq {
     /// foto de perfil (data URL pequena) ou vazio
     #[serde(default)]
     pub av: String,
-    /// Prova de que este PC já foi aceito antes: HMAC-SHA256(chave = identificador do PC,
+    /// Prova de que este PC já passou pela sala: HMAC-SHA256(chave = identificador do PC,
     /// mensagem = id + "\n" + sdp). O identificador em si nunca passa pelo relay (vai só pelo
     /// canal cifrado de ponta a ponta, depois de conectar), e a prova não serve para outro pedido
     /// porque está presa à oferta (impressão digital DTLS) deste pedido.
@@ -147,7 +147,7 @@ pub struct Swap {
     /// nome da sala
     pub name: String,
     /// senha de uma vez só: o anfitrião antigo prova com ela (como `proof`) que é ele voltando,
-    /// e entra sem precisar de aprovação. Não serve para mais nada e vence em 2 minutos.
+    /// e é reconhecido como quem passou a sala. Não serve para mais nada e vence em 2 minutos.
     pub token: String,
 }
 
