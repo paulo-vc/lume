@@ -25,7 +25,9 @@ sem instalação e sem servidor próprio. Só entra na sala quem tem o código e
   com `LUME_WEBKIT=1`), cai para a interface embutida no WebKitGTK com WebRTC e captura pelo PipeWire.
 - **Teste de rede:** "Testar minha rede" diz se o PC recebe conexões (porta, IPv6, tipo de NAT) e o
   que fazer. Na troca de anfitrião, assume quem tem a rede mais aberta.
-- **Aviso de versão nova** na barra lateral.
+- **Atualiza sozinho:** quando sai versão nova, aparece um aviso na barra lateral. Um clique baixa,
+  confere o arquivo (SHA-256 publicado pelo GitHub), troca o `Lume.exe` e reabre, voltando para a sala
+  em que você estava (`update.rs`, Windows).
 
 ## Entrar numa sala
 
@@ -95,7 +97,7 @@ sem instalação e sem servidor próprio. Só entra na sala quem tem o código e
 - **Interface:** política de conteúdo (CSP) que só permite os arquivos do próprio app; nomes e fotos
   vindos de outras pessoas são tratados como texto ou imagem embutida validada.
 - **Nada é coletado.** A única consulta externa além dos relays e do STUN é a página pública de
-  lançamentos do GitHub, para o aviso de versão nova.
+  lançamentos do GitHub, para o aviso de versão nova e, se você clicar, o download dela.
 
 ## Compilar
 

@@ -1176,7 +1176,7 @@ setInterval(async () => {
   $('sLoss').textContent = loss != null ? loss.toFixed(1) + '%' : '—';
 }, 1000);
 
-// ---------- aviso de versão nova ----------
+// ---------- versão nova ----------
 // Só consulta a página pública de lançamentos do projeto; nada sobre você é enviado.
 function newer(a, b) {
   const p = v => String(v).replace(/^v/, '').split(/[.-]/).map(x => parseInt(x, 10) || 0);
@@ -1184,18 +1184,60 @@ function newer(a, b) {
   for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
   return false;
 }
+// upd: 'ready' = avisada, 'busy' = baixando ou trocando, 'done' = baixada e conferida, 'web' = falhou
+// aqui, baixa pelo navegador.
+let upd = '', updNew = '';
 async function checkUpdate() {
+  if (upd === 'busy' || upd === 'done') return;
   try {
     const cur = await invoke('app_version');
     const r = await fetch('https://api.github.com/repos/paulo-vc/lume/releases/latest', { headers: { Accept: 'application/vnd.github+json' }, credentials: 'omit', referrerPolicy: 'no-referrer' });
     if (!r.ok) return;
     const tag = String((await r.json()).tag_name || '');
     if (!/^v?\d+\.\d+\.\d+$/.test(tag) || !newer(tag, cur)) return;
-    $('updVer').textContent = `${tag.replace(/^v/, '')} (você tem ${cur})`;
+    updNew = tag.replace(/^v/, '');
+    setUpd('ready', `${updNew} (você tem ${cur})`, 'Atualizar');
     $('update').hidden = false;
   } catch {}
 }
-$('updGo').onclick = () => { invoke('open_update').catch(() => {}); toast('Baixando no navegador. Feche o Lume e abra o arquivo novo.', 5000); };
+function setUpd(st, text, btn) {
+  upd = st; $('updVer').textContent = text;
+  $('updGo').textContent = btn || ''; $('updGo').hidden = !btn;
+}
+listen('update-progress', ({ payload }) => { if (upd === 'busy') $('updVer').textContent = `Baixando ${updNew}… ${payload | 0}%`; });
+function updFailed(err) {
+  setUpd('web', `Não deu para atualizar: ${err}`, 'Baixar');
+}
+// Baixa e confere sem atrapalhar. Fora de uma sala, já reinicia; numa sala, espera a pessoa mandar.
+async function downloadUpdate() {
+  setUpd('busy', `Baixando ${updNew}…`);
+  try { updNew = await invoke('download_update'); } catch (err) { return updFailed(err); }
+  if (!S.role && !S.guestPc) return restartUpdate();
+  setUpd('done', `${updNew} pronta. Reiniciar leva uns segundos e você volta para a sala.`, 'Reiniciar');
+}
+async function restartUpdate() {
+  setUpd('busy', 'Reiniciando…');
+  // Sai da sala avisando os outros (se eu era o anfitrião, alguém assume) e volta nela ao reabrir.
+  const code = S.role === 'host' ? S.room.code : S.role === 'guest' ? S.joinCode : '';
+  if (S.role) { leave(); await new Promise(r => setTimeout(r, 1000)); }
+  try {
+    if (code) localStorage.setItem('sl.back', JSON.stringify({ code, at: Date.now() }));
+    await invoke('apply_update');
+  } catch (err) { updFailed(err); if (code) backToRoom(); }
+}
+function backToRoom() {
+  let b = null;
+  try { b = JSON.parse(localStorage.getItem('sl.back')); localStorage.removeItem('sl.back'); } catch {}
+  const r = b && Date.now() - b.at < 120000 && roomByCode(b.code);
+  if (!r || S.role) return;
+  if (r.role === 'host') openRoom(r.name, r.code);
+  else { openModal('join'); $('jCode').value = r.code; guestStart(); }
+}
+$('updGo').onclick = () => {
+  if (upd === 'ready') return downloadUpdate();
+  if (upd === 'done') return restartUpdate();
+  if (upd === 'web') { invoke('open_update').catch(() => {}); toast('Baixando no navegador. Feche o Lume e abra o arquivo novo.', 5000); }
+};
 if (!WEB) { setTimeout(checkUpdate, 3000); setInterval(checkUpdate, 6 * 3600 * 1000); }
 
 document.addEventListener('fullscreenchange', () => {
@@ -1212,3 +1254,4 @@ document.addEventListener('fullscreenchange', () => {
 window.addEventListener('resize', () => { if (!document.fullscreenElement) layoutTiles(); });
 window.addEventListener('beforeunload', leave);
 render();
+if (!WEB) backToRoom(); // reabriu depois de atualizar
