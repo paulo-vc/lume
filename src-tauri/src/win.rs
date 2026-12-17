@@ -379,7 +379,7 @@ fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Abre no navegador o download da versão mais nova (endereço fixo; a página não escolhe o link).
+/// Reserva da atualização pelo app: abre no navegador o download da versão mais nova (endereço fixo; a página não escolhe o link).
 #[tauri::command]
 fn open_update() {
     use windows::core::w;
@@ -463,6 +463,9 @@ async fn expose_offer(sdp: String) -> String {
 // sobreposição de hardware (MPO) para mostrar vídeo. Fica guardado num arquivo porque a parte da
 // janela só vale quando o app abre.
 
+pub const WEBVIEW_ARGS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+pub const COMPAT_FLAG: &str = "--disable-direct-composition-video-overlays";
+
 fn compat_file() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|d| std::path::Path::new(&d).join("app.lume.desktop").join("compat"))
 }
@@ -500,11 +503,9 @@ fn apply_compat_at_start() {
         return;
     }
     crate::gpu::COMPAT.store(true, Ordering::SeqCst);
-    const VAR: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
-    let flag = "--disable-direct-composition-video-overlays";
-    let cur = std::env::var(VAR).unwrap_or_default();
-    if !cur.contains(flag) {
-        std::env::set_var(VAR, format!("{cur} {flag}").trim());
+    let cur = std::env::var(WEBVIEW_ARGS).unwrap_or_default();
+    if !cur.contains(COMPAT_FLAG) {
+        std::env::set_var(WEBVIEW_ARGS, format!("{cur} {COMPAT_FLAG}").trim());
     }
 }
 
@@ -516,6 +517,7 @@ fn cancel_join(st: State<AppState>) {
 }
 
 pub fn run() {
+    crate::update::finish_at_start();
     apply_compat_at_start();
     tauri::Builder::default()
         .setup(|app| {
@@ -566,6 +568,8 @@ pub fn run() {
             relay_stop,
             app_version,
             open_update,
+            crate::update::download_update,
+            crate::update::apply_update,
             get_compat,
             set_compat
         ])
