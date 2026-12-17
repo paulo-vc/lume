@@ -19,11 +19,11 @@ struct Host {
     keys: Keys,
     bus: Arc<Bus>,
     listener: tokio::task::JoinHandle<()>,
-    /// pedidos esperando o anfitrião aceitar ou recusar
+    /// pedidos de entrada ainda sem resposta (a interface responde na hora)
     pending: HashMap<String, (JoinReq, Instant)>,
     /// respostas já dadas (reenviadas se o convidado repetir o pedido)
     answered: HashMap<String, Vec<u8>>,
-    /// pedidos com o Aceitar em andamento
+    /// pedidos sendo respondidos agora
     accepting: std::collections::HashSet<String>,
     members: Vec<String>,
 }
@@ -72,6 +72,9 @@ fn listen_requests(app: AppHandle, keys: Keys) -> (Arc<Bus>, tokio::task::JoinHa
                 p.1 = Instant::now(); // o convidado continua esperando
                 continue;
             }
+            // Pedido que ficou sem resposta e parou de se repetir (a pessoa desistiu) sai da fila.
+            let accepting = &h.accepting;
+            h.pending.retain(|id, p| accepting.contains(id) || p.1.elapsed() < Duration::from_secs(15));
             if h.pending.len() >= 24 || req.id.len() > 32 {
                 continue;
             }
@@ -131,17 +134,18 @@ fn answer(h: &mut Host, id: &str, res: &JoinRes) {
     h.answered.insert(id.to_string(), sealed);
 }
 
-/// Aceita: cria a conexão nativa para esse convidado e manda a resposta pelo relay.
+/// Cria a conexão nativa para quem pediu para entrar e manda a resposta pelo relay. Ter o código
+/// da sala basta: a interface chama isto sozinha a cada pedido.
 #[tauri::command]
 async fn approve_request(st: State<'_, AppState>, id: String) -> Result<String, String> {
     let req = {
         let mut g = st.host.lock().unwrap();
         let h = g.as_mut().ok_or("Nenhuma sala aberta")?;
         // O pedido fica em `pending` até a resposta sair: o convidado repete o pedido a cada
-        // poucos segundos e, se ele sumisse daqui antes, a repetição viraria um segundo cartão.
+        // poucos segundos e, se ele sumisse daqui antes, a repetição viraria uma segunda entrada.
         let mut req = h.pending.get(&id).map(|p| p.0.clone()).ok_or("Esse pedido não existe mais")?;
         if !h.accepting.insert(id.clone()) {
-            return Err("Esse pedido já está sendo aceito".into());
+            return Err("Esse pedido já está sendo respondido".into());
         }
         // +1 conta o próprio anfitrião (a sala comporta MAX_MEMBERS pessoas no total).
         if h.members.len() + 1 >= room::MAX_MEMBERS {
@@ -198,26 +202,7 @@ fn swap_request(st: State<AppState>, id: String) -> Result<String, String> {
     Ok(token)
 }
 
-#[tauri::command]
-fn deny_request(st: State<AppState>, id: String) {
-    if let Some(h) = st.host.lock().unwrap().as_mut() {
-        if !h.accepting.contains(&id) && h.pending.remove(&id).is_some() {
-            answer(h, &id, &JoinRes { ok: false, sdp: String::new(), why: "O anfitrião recusou a entrada".into(), swap: None });
-        }
-    }
-}
-
-/// Pedidos que ainda estão valendo. Quem parou de repetir o pedido (desistiu) sai da lista.
-#[tauri::command]
-fn list_requests(st: State<AppState>) -> Vec<String> {
-    let mut g = st.host.lock().unwrap();
-    let Some(h) = g.as_mut() else { return vec![] };
-    let accepting = h.accepting.clone();
-    h.pending.retain(|id, p| accepting.contains(id) || p.1.elapsed() < Duration::from_secs(15));
-    h.pending.keys().cloned().collect()
-}
-
-/// Quem pediu para entrar já foi aceito antes? Confere a prova do pedido contra os
+/// Quem pediu para entrar já passou por esta sala? Confere a prova do pedido contra os
 /// identificadores guardados desta sala e devolve o que bateu.
 #[tauri::command]
 fn check_proof(st: State<AppState>, id: String, uids: Vec<String>) -> Option<String> {
@@ -334,7 +319,7 @@ fn set_quality(st: State<AppState>, quality: Quality) {
 
 // ---------- convidado ----------
 
-/// Manda o pedido de entrada pelo relay e espera o anfitrião aceitar. Devolve a resposta SDP
+/// Manda o pedido de entrada pelo relay e espera o anfitrião responder. Devolve a resposta SDP
 /// (texto) ou, se o anfitrião passou a sala para cá, `{ swap: { name, token } }`.
 #[tauri::command]
 async fn join_room(
@@ -373,7 +358,7 @@ async fn join_room(
                 let Some(msg) = msg else { return Err("Conexão com os servidores de encontro caiu".into()) };
                 let Some(res) = keys.open::<JoinRes>(&msg) else { continue };
                 if !res.ok {
-                    return Err(if res.why.is_empty() { "O anfitrião recusou a entrada".into() } else { res.why });
+                    return Err(if res.why.is_empty() { "Não foi possível entrar na sala".into() } else { res.why });
                 }
                 if let Some(s) = res.swap {
                     let token_ok = s.token.len() == 32 && s.token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
@@ -555,9 +540,7 @@ pub fn run() {
             relays_online,
             approve_request,
             swap_request,
-            deny_request,
             remove_peer,
-            list_requests,
             check_proof,
             ctl_send,
             accept_viewer,
