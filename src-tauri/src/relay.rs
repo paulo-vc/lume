@@ -10,7 +10,6 @@ use rtc::peer_connection::configuration::interceptor_registry::register_default_
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
-use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
@@ -82,7 +81,8 @@ async fn build(track_tx: Option<mpsc::UnboundedSender<Arc<dyn TrackRemote>>>, ex
             .map_err(|x| e(&x))?
             .with(rtc::interceptor::Slot::from(crate::keyreq::SLOT), crate::keyreq::KeyframeRequests::default());
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer { urls: vec!["stun:stun.l.google.com:19302".into(), "stun:stun.cloudflare.com:3478".into()], ..Default::default() }])
+        .with_ice_servers(crate::turn::ice_servers(!expose))
+        .with_ice_transport_policy(crate::turn::policy(!expose))
         .build();
     let (gather_tx, gather_rx) = mpsc::channel(1);
     let mapping = if expose { crate::net::open_port().await } else { None };

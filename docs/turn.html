@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Servidor TURN no Lume: guia</title>
+<meta name="description" content="Como conseguir um servidor TURN e configurar no Lume, para quando a conexão direta não funciona.">
+<link rel="icon" href="icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@900&family=Red+Hat+Text:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<main class="doc">
+  <nav class="nav" aria-label="Principal">
+    <a class="mono" href="./" aria-label="Lume, início"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><g stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 4v16M4 12h16M6.3 6.3l11.4 11.4M17.7 6.3 6.3 17.7"/></g></svg></a>
+    <div class="links"><a href="./">Início</a><a href="app/">Versão web</a></div>
+  </nav>
+
+  <h1>Servidor TURN</h1>
+  <p class="lead">O Lume conecta um PC direto no outro. Quando a internet dos dois lados não deixa, um servidor TURN repassa o vídeo. É opcional, e o Lume não traz nenhum: você usa o seu.</p>
+
+  <h2>Você precisa?</h2>
+  <p>Só se alguém não consegue entrar na sala ou ver uma tela. Antes, tente o que é de graça e não precisa de servidor:</p>
+  <ol>
+    <li>No app, clique em <b>Testar minha rede</b> e veja o que ele sugere.</li>
+    <li>Peça para outra pessoa criar a sala, de preferência quem tiver a rede aberta no teste.</li>
+    <li>Ligue o UPnP no roteador, se estiver desligado.</li>
+  </ol>
+  <p>Se nada disso resolver, siga em frente. <b>Basta uma pessoa configurar.</b> Se for quem cria a sala, serve para todo mundo que entrar nela.</p>
+  <p>O TURN não melhora internet lenta nem Wi-Fi ruim. E o Lume só passa por ele quando o caminho direto não funciona.</p>
+
+  <h2>1. Consiga um servidor</h2>
+
+  <h3>ExpressTURN: o mais simples</h3>
+  <p>Plano grátis de 1000 GB por mês, com usuário e senha fixos.</p>
+  <ol>
+    <li>Crie uma conta em <a href="https://www.expressturn.com/">expressturn.com</a>.</li>
+    <li>No painel, copie o endereço do servidor, o usuário e a senha.</li>
+    <li>No Lume, escreva <code>turn:</code> antes do endereço, por exemplo <code>turn:servidor.com:3478</code>.</li>
+  </ol>
+
+  <h3>Metered Open Relay</h3>
+  <p>20 GB grátis por mês, o que dá umas 5 horas de uma pessoa assistindo a 8 Mbps (ou metade, se o serviço contar a entrada e a saída).</p>
+  <ol>
+    <li>Crie uma conta em <a href="https://www.metered.ca/tools/openrelay/">metered.ca</a> e gere uma credencial TURN no painel.</li>
+    <li>Copie o trecho de código com a lista <code>iceServers</code> e cole inteiro no campo de endereço do Lume. Ele separa os endereços, o usuário e a senha sozinho.</li>
+  </ol>
+
+  <h3>Cloudflare: só para quem é técnico</h3>
+  <p>1000 GB grátis por mês, depois US$ 0,05 por GB. Só que as credenciais vencem em no máximo 48 horas, então você teria que gerar e colar uma nova toda vez. Os passos estão na <a href="https://developers.cloudflare.com/realtime/turn/generate-credentials/">documentação deles</a>, e a resposta também pode ser colada inteira no Lume.</p>
+
+  <p class="fine">Limites e preços vistos nos sites dos serviços em dezembro de 2026. Eles podem mudar. O Lume não tem ligação com nenhum deles.</p>
+
+  <h3>Seu próprio servidor</h3>
+  <p>Serve qualquer máquina Linux com IP público, como uma VPS. O programa se chama coturn. No Ubuntu ou Debian:</p>
+  <pre><code>sudo apt update
+sudo apt install coturn
+sudo nano /etc/turnserver.conf</code></pre>
+  <p>Apague o que estiver no arquivo e cole isto, trocando a senha e o IP:</p>
+  <pre><code>listening-port=3478
+min-port=49152
+max-port=49999
+external-ip=SEU_IP_PUBLICO
+realm=lume
+fingerprint
+lt-cred-mech
+user=lume:UMA_SENHA_LONGA
+no-multicast-peers
+# impede que usem o servidor para alcançar a rede interna dele
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255</code></pre>
+  <p>Se a VPS tiver um IP interno além do público (comum em nuvens grandes), use <code>external-ip=IP_PUBLICO/IP_INTERNO</code>. Depois ligue o serviço:</p>
+  <pre><code>echo TURNSERVER_ENABLED=1 | sudo tee -a /etc/default/coturn
+sudo systemctl enable coturn
+sudo systemctl restart coturn</code></pre>
+  <p>Libere no firewall da VPS e no painel do provedor: <b>3478 UDP e TCP</b> e <b>49152 a 49999 UDP</b>. No Lume, use <code>turn:SEU_IP_PUBLICO:3478</code>, usuário <code>lume</code> e a sua senha.</p>
+
+  <h2>2. Coloque no Lume</h2>
+  <ol>
+    <li>Na barra lateral, clique em <b>Servidor TURN</b>. No celular, o botão fica em <b>Entrar numa sala</b>.</li>
+    <li>Cole o endereço (um por linha), o usuário e a senha.</li>
+    <li>Clique em <b>Salvar e testar</b>. O Lume mostra o que funcionou em cada endereço.</li>
+    <li>Entre na sala de novo. Quem já estava conectado continua como estava.</li>
+  </ol>
+  <p>Para quem está assistindo, o quadro <b>Conexão</b> mostra “pelo servidor TURN” quando o vídeo passa por ele, e “direta” quando não.</p>
+
+  <h2>3. Qual endereço usar</h2>
+  <div class="tbl"><table>
+    <thead><tr><th>Endereço</th><th>Entrar e assistir</th><th>Criar sala e transmitir no app</th></tr></thead>
+    <tbody>
+      <tr><td><code>turn:servidor.com:3478</code> (UDP)</td><td>Sim</td><td>Sim</td></tr>
+      <tr><td><code>turn:servidor.com:80?transport=tcp</code></td><td>Sim</td><td>Não</td></tr>
+      <tr><td><code>turns:servidor.com:443?transport=tcp</code></td><td>Sim</td><td>Não</td></tr>
+    </tbody>
+  </table></div>
+  <p>Use o primeiro sempre que der. Os outros dois ajudam quem está numa rede que bloqueia UDP, como a de algumas empresas e escolas: adicione junto com o primeiro. Na versão web, os três valem para tudo.</p>
+
+  <h2>Quanto gasta</h2>
+  <p>Só o que passa pelo servidor conta. A 8 Mbps, são cerca de 3,6 GB por hora para cada pessoa que assiste por ele. Para gastar menos, baixe o bitrate máximo em <b>Qualidade</b>.</p>
+
+  <h2>Se não funcionar</h2>
+  <dl>
+    <dt>“Usuário ou senha recusados”</dt><dd>Copie de novo, sem espaços. Alguns serviços dão senhas que vencem: gere outra.</dd>
+    <dt>“Sem resposta”</dt><dd>Endereço ou porta errados, ou um firewall no caminho. No seu próprio servidor, confira se as portas foram liberadas também no painel do provedor.</dd>
+    <dt>O teste passa, mas ninguém conecta</dt><dd>No seu próprio servidor, quase sempre é o <code>external-ip</code> errado ou a faixa 49152 a 49999 UDP fechada.</dd>
+    <dt>Criar sala não funciona, mas assistir sim</dt><dd>Falta um endereço por UDP, ou a sua rede bloqueia UDP. Nesse caso, entre na sala de outra pessoa em vez de criar.</dd>
+  </dl>
+
+  <h2>Privacidade</h2>
+  <p>O vídeo e o som passam pelo servidor cifrados de ponta a ponta: o dono dele não vê a sua tela. Ele vê os IPs de quem conecta e quanto tráfego passou. O endereço, o usuário e a senha ficam só no seu PC e não vão para as outras pessoas da sala. Não publique a senha: quem tiver pode gastar o seu limite.</p>
+</main>
+</body>
+</html>

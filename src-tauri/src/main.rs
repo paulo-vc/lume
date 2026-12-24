@@ -28,6 +28,8 @@ mod signal;
 #[cfg(windows)]
 mod stream;
 #[cfg(windows)]
+mod turn;
+#[cfg(windows)]
 mod update;
 #[cfg(windows)]
 mod win;

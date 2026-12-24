@@ -79,8 +79,13 @@ use **Convidar > Trocar código**: o antigo para de funcionar e quem já está d
 - **Pedidos de quadro-chave** (`keyreq.rs`): um interceptador entrega ao app os pedidos de imagem
   completa (PLI/FIR) de quem assiste, que a biblioteca de WebRTC descartaria. Assim uma perda de
   pacote é recuperada na hora, em vez de esperar o quadro-chave automático (a cada 10 s).
-- **Limite:** não há servidor externo de retransmissão. Se a internet do anfitrião e a de um
-  convidado usarem CGNAT e nenhuma tiver IPv6, os dois não se conectam. O convite mostra se o seu
+- **Servidor TURN próprio** (opcional, `turn.rs`): o Lume não traz nenhum, mas quem tiver um cola o
+  endereço, o usuário e a senha em **Servidor TURN**. É o último recurso, usado só quando o caminho
+  direto falha, e basta um dos lados ter. Guia: `docs/turn.html`. As conexões nativas (criar sala e
+  transmitir pelo app) só usam TURN por UDP, porque a `webrtc-rs` ignora `transport=tcp` e `turns:`;
+  quem assiste e a versão web aceitam todos.
+- **Limite:** sem TURN, se a internet do anfitrião e a de um convidado usarem CGNAT e nenhuma tiver
+  IPv6, os dois não se conectam. O convite mostra se o seu
   roteador abriu a porta, se o UPnP está desligado ou se a sua internet usa CGNAT.
 
 ## Segurança
@@ -98,7 +103,9 @@ use **Convidar > Trocar código**: o antigo para de funcionar e quem já está d
   para outro pedido. Serve para a lista da sala e a reconexão, não para liberar a entrada.
 - **Interface:** política de conteúdo (CSP) que só permite os arquivos do próprio app; nomes e fotos
   vindos de outras pessoas são tratados como texto ou imagem embutida validada.
-- **Nada é coletado.** A única consulta externa além dos relays e do STUN é a página pública de
+- **TURN:** o endereço e a senha ficam só no PC de quem configurou e não vão para a sala. O servidor
+  repassa dados já cifrados; vê os IPs e o volume.
+- **Nada é coletado.** A única consulta externa além dos relays, do STUN e do TURN (se configurado) é a página pública de
   lançamentos do GitHub, para o aviso de versão nova e, se você clicar, o download dela.
 
 ## Compilar

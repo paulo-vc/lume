@@ -382,11 +382,20 @@ fn app_version() -> &'static str {
 /// Reserva da atualização pelo app: abre no navegador o download da versão mais nova (endereço fixo; a página não escolhe o link).
 #[tauri::command]
 fn open_update() {
-    use windows::core::w;
+    open_url(windows::core::w!("https://github.com/paulo-vc/lume/releases/latest/download/Lume.exe"));
+}
+
+/// Abre no navegador o guia do servidor TURN (endereço fixo; a página não escolhe o link).
+#[tauri::command]
+fn open_turn_guide() {
+    open_url(windows::core::w!("https://paulo-vc.github.io/lume/turn.html"));
+}
+
+fn open_url(url: windows::core::PCWSTR) {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     unsafe {
-        ShellExecuteW(None, w!("open"), w!("https://github.com/paulo-vc/lume/releases/latest/download/Lume.exe"), None, None, SW_SHOWNORMAL);
+        ShellExecuteW(None, windows::core::w!("open"), url, None, None, SW_SHOWNORMAL);
     }
 }
 
@@ -571,7 +580,10 @@ pub fn run() {
             crate::update::download_update,
             crate::update::apply_update,
             get_compat,
-            set_compat
+            set_compat,
+            open_turn_guide,
+            crate::turn::set_turn,
+            crate::turn::test_turn
         ])
         .run(tauri::generate_context!())
         .expect("falha ao iniciar o Lume");

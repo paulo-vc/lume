@@ -80,9 +80,100 @@ function preferH264(transceiver) {
   if (h264.length) transceiver.setCodecPreferences([...h264, ...rest]);
 }
 
-// Conexão só para assistir (vídeo + áudio).
-function recvPc() {
-  const pc = new RTCPeerConnection({ iceServers: ICE });
+// ---------- servidor TURN próprio (opcional) ----------
+// O Lume não traz nenhum: a pessoa cola o dela. Fica só neste PC e nunca vai para a sala. O WebRTC
+// só usa o TURN quando o caminho direto não funciona, e basta um dos dois lados ter.
+let turn = null; // { urls, user, pass }
+function rtcTurn(t) { return { urls: t.urls, username: t.user, credential: t.pass }; }
+// Um endereço inválido faria o navegador recusar toda conexão, até as diretas: confere antes de usar.
+function okTurn(t) {
+  if (!t || !Array.isArray(t.urls) || !t.urls.length || !t.urls.every(u => typeof u === 'string' && /^turns?:/.test(u)) || typeof t.user !== 'string' || typeof t.pass !== 'string' || !t.user || !t.pass) return false;
+  if (typeof RTCPeerConnection === 'undefined') return false;
+  try { new RTCPeerConnection({ iceServers: [rtcTurn(t)] }).close(); return true; } catch { return false; }
+}
+function useTurn(t) { turn = t; return invoke('set_turn', { turn: t }).catch(() => {}); }
+try { const t = JSON.parse(localStorage.getItem('sl.turn') || 'null'); if (okTurn(t)) useTurn(t); } catch {}
+
+// Aceita endereços soltos (um por linha) ou o trecho de código que o serviço mostra, do qual tira
+// também o usuário e a senha.
+function parseTurn(text) {
+  const s = String(text);
+  let urls = [...s.matchAll(/\bturns?:[^\s"'`,;<>()[\]{}]+/gi)].map(m => m[0]);
+  if (!urls.length) urls = s.split(/[\s,;]+/).filter(x => /^[a-z0-9.-]+\.[a-z0-9-]+(:\d+)?$/i.test(x)).map(x => 'turn:' + x);
+  // Os navegadores bloqueiam a porta 53, que alguns serviços incluem na lista.
+  urls = [...new Set(urls.map(u => u.replace(/^(turns?):(\/\/)?/i, (_, k) => k.toLowerCase() + ':')))].filter(u => !/:53(\?|$)/.test(u)).slice(0, 6);
+  const field = k => (s.match(new RegExp(`\\b(?:${k})["']?\\s*[:=]\\s*(["'])(.+?)\\1`, 'i')) || [])[2] || '';
+  return { urls, user: field('username'), pass: field('credential|password') };
+}
+
+// Pede um endereço de repasse a um servidor, como numa conexão de verdade. Devolve '' se deu certo ou o motivo.
+function probeTurn(url, t) {
+  return new Promise(res => {
+    let pc, why = '', done = false;
+    const end = r => { if (done) return; done = true; clearTimeout(timer); if (pc) pc.close(); res(r); };
+    const timer = setTimeout(() => end(why || 'Sem resposta: confira o endereço e a porta'), 9000);
+    try {
+      pc = new RTCPeerConnection({ iceServers: [{ ...rtcTurn(t), urls: [url] }], iceTransportPolicy: 'relay' });
+      pc.onicecandidate = e => { if (e.candidate && / typ relay/.test(e.candidate.candidate)) end(''); else if (!e.candidate) end(why || 'Sem resposta: confira o endereço e a porta'); };
+      pc.onicecandidateerror = e => { if (e.errorCode === 401) why = 'Usuário ou senha recusados (ou vencidos)'; else if (e.errorCode && e.errorCode !== 701 && !why) why = `O servidor recusou (erro ${e.errorCode})`; };
+      pc.createDataChannel('t');
+      pc.setLocalDescription().catch(() => end('Endereço inválido'));
+    } catch { end('Endereço inválido'); }
+  });
+}
+
+function openTurn() {
+  sheet.innerHTML = `<h2>Servidor TURN</h2><p>Opcional. É um servidor na internet que repassa o vídeo quando a conexão direta não funciona. O Lume não tem um próprio: use o seu ou o de um serviço. Basta uma das duas pessoas ter; se for quem criou a sala, serve para todo mundo dela.</p>
+    <p><a class="lnk" id="tGuide" href="../turn.html" target="_blank" rel="noopener">Como conseguir um: guia passo a passo</a></p>
+    <label for="tUrls">Endereço (um por linha, ou cole o código que o serviço mostrou)</label><textarea class="field area" id="tUrls" rows="3" spellcheck="false" autocomplete="off" placeholder="turn:exemplo.com:3478"></textarea>
+    <label for="tUser">Usuário</label><input class="field" id="tUser" spellcheck="false" autocomplete="off">
+    <label for="tPass">Senha</label><input class="field" id="tPass" type="password" autocomplete="off">
+    <p>Fica guardado só neste ${WEB ? 'navegador' : 'PC'}. O servidor não vê a sua tela (o vídeo passa cifrado), mas vê os IPs e quanto passou.</p>
+    <div class="nettest" id="tRes" aria-live="polite"></div>
+    <div class="act">${turn ? '<button class="btn ghost" id="tDel">Remover</button>' : ''}<button class="btn ghost" id="x">Fechar</button><button class="btn pri" id="tOk">Salvar e testar</button></div>`;
+  if (turn) { $('tUrls').value = turn.urls.join('\n'); $('tUser').value = turn.user; $('tPass').value = turn.pass; }
+  if (!WEB) $('tGuide').onclick = e => { e.preventDefault(); invoke('open_turn_guide').catch(() => {}); };
+  $('x').onclick = closeModal;
+  // Colou o código do serviço: separa nos campos.
+  $('tUrls').oninput = () => {
+    const p = parseTurn($('tUrls').value);
+    if (!p.urls.length || (!p.user && !p.pass)) return;
+    $('tUrls').value = p.urls.join('\n');
+    if (p.user) $('tUser').value = p.user;
+    if (p.pass) $('tPass').value = p.pass;
+  };
+  if ($('tDel')) $('tDel').onclick = () => { try { localStorage.removeItem('sl.turn'); } catch {} useTurn(null); openTurn(); toast('Servidor TURN removido'); };
+  $('tOk').onclick = async () => {
+    const t = { urls: parseTurn($('tUrls').value).urls, user: $('tUser').value.trim(), pass: $('tPass').value.trim() };
+    if (!t.urls.length) return toast('Cole o endereço do servidor, como turn:exemplo.com:3478');
+    if (!t.user || !t.pass) return toast('Preencha o usuário e a senha do servidor');
+    if (!okTurn(t)) return toast('Esse endereço não é válido. Confira com o serviço.', 4000);
+    try { localStorage.setItem('sl.turn', JSON.stringify(t)); } catch {}
+    await useTurn(t);
+    openTurn();
+    await runTurnTest(t);
+  };
+  modal.classList.add('show');
+}
+async function runTurnTest(t) {
+  const box = $('tRes'), btn = $('tOk');
+  btn.disabled = true;
+  box.innerHTML = '<div class="mute">Salvo. Testando… (até 10 segundos)</div>';
+  const [seen, app] = await Promise.all([Promise.all(t.urls.map(u => probeTurn(u, t))), WEB ? null : invoke('test_turn', { turn: t }).catch(() => null)]);
+  btn.disabled = false;
+  const any = seen.some(r => !r);
+  let html = t.urls.map((u, i) => netRow(!seen[i], u, seen[i] || 'Funciona')).join('');
+  // Criar sala e transmitir usam a conexão nativa do app, que só fala TURN por UDP (ver turn.rs).
+  if (app) html += netRow(app.ok ? true : any ? null : false, 'Criar sala e transmitir por este PC',
+    app.ok ? 'Funciona' : !app.usable ? 'Precisa de um endereço por UDP (turn: sem transport=tcp). Com os de cima, o TURN vale só para entrar e assistir.' : any ? 'O servidor não respondeu por UDP. O TURN vale só para entrar e assistir.' : 'O servidor não respondeu');
+  box.innerHTML = html + `<div class="mute">${any || (app && app.ok) ? 'Salvo. Vale para as próximas conexões: quem já está na sala continua como está.' : 'Salvo, mas nenhum endereço funcionou.'}</div>`;
+  box.scrollIntoView({ block: 'nearest' });
+}
+
+// Conexão só para assistir (vídeo + áudio). `local`: a prévia, que não sai deste PC.
+function recvPc(local = false) {
+  let only = false; try { only = !local && localStorage.getItem('sl.forceTurn') === '1'; } catch {} // só para teste
+  const pc = new RTCPeerConnection({ iceServers: turn && !local ? [...ICE, rtcTurn(turn)] : ICE, iceTransportPolicy: only ? 'relay' : 'all' });
   preferH264(pc.addTransceiver('video', { direction: 'recvonly' }));
   pc.addTransceiver('audio', { direction: 'recvonly' });
   return pc;
@@ -300,12 +391,14 @@ function openModal(kind) {
     showNet();
   }
   if (kind === 'net') return void openNetTest();
+  if (kind === 'turn') return void openTurn();
   if (kind === 'join') {
     if (S.role) return toast('Saia da sala atual primeiro');
     sheet.innerHTML = `<h2>Entrar numa sala</h2><p>Digite o código que o anfitrião te mandou.</p>
       <label>Seu nome</label><input class="field" id="jName" value="${esc(myName())}" maxlength="32">
       <label>Código da sala</label><input class="field codein" id="jCode" placeholder="K7QM-2XPD-9RTA" maxlength="20" spellcheck="false" autocomplete="off">
       <div class="mute" id="jStatus" style="font-size:12px;margin-top:8px;min-height:16px"></div>
+      <button class="plainbtn onlySmall" data-open="turn">Servidor TURN</button>
       <div class="act"><button class="btn ghost" id="x">Cancelar</button><button class="btn pri" id="go">Entrar</button></div>`;
     $('x').onclick = () => { invoke('cancel_join').catch(() => {}); if (S.guestPc && S.role !== 'guest') { S.guestPc.close(); S.guestPc = null; } closeModal(); };
     $('go').onclick = guestStart;
@@ -340,6 +433,7 @@ async function measureNet() {
   return d;
 }
 if (!WEB) setTimeout(measureNet, 5000);
+const netRow = (ok, title, text) => `<div class="nrow ${ok === true ? 'ok' : ok === false ? 'bad' : ''}"><b>${ico(ok === true ? 'check' : ok === false ? 'x' : 'minus', 15)}</b><div><span>${esc(title)}</span><small>${esc(text)}</small></div></div>`;
 async function openNetTest() {
   sheet.innerHTML = `<h2>Testar minha rede</h2><p>Vê se este PC consegue receber conexões dos amigos e, se não, o que fazer.</p>
     <div class="nettest" id="nt"><div class="mute">Testando… (uns 5 segundos)</div></div>
@@ -350,11 +444,11 @@ async function openNetTest() {
   const [d, relays] = await Promise.all([measureNet(), invoke('test_relays').catch(() => 0)]);
   if (!$('nt')) return;
   if (!d) { $('nt').innerHTML = '<div class="mute">Não consegui testar.</div>'; return; }
-  const row = (ok, title, text) => `<div class="nrow ${ok === true ? 'ok' : ok === false ? 'bad' : ''}"><b>${ico(ok === true ? 'check' : ok === false ? 'x' : 'minus', 15)}</b><div><span>${esc(title)}</span><small>${esc(text)}</small></div></div>`;
+  const row = netRow;
   const verdict = {
     aberta: ['Sua rede é aberta', 'Qualquer amigo consegue entrar nas salas que você criar. Você é um ótimo anfitrião.'],
     comum: ['Sua rede é comum', 'Conecta direto com a maioria. Com quem tiver rede fechada, a sala usa a retransmissão do anfitrião.'],
-    fechada: ['Sua rede é fechada', 'Entre nas salas de quem tem rede aberta em vez de criar. Para abrir: ligue o UPnP no roteador, peça IPv6 ou IP público ao provedor, ou usem uma rede virtual como o Radmin VPN.'],
+    fechada: ['Sua rede é fechada', 'Entre nas salas de quem tem rede aberta em vez de criar. Para abrir: ligue o UPnP no roteador, peça IPv6 ou IP público ao provedor, usem uma rede virtual como o Radmin VPN ou configure um servidor TURN.'],
     sem_internet: ['Sem acesso à internet pelo Lume', 'O firewall do Windows ou o antivírus pode estar bloqueando o Lume. Libere o Lume.exe em redes Privada e Pública.'],
   }[d.nat] || ['', ''];
   $('nt').innerHTML = `<div class="nverdict n${d.score}"><b>${esc(verdict[0])}</b><span>${esc(verdict[1])}</span></div>`
@@ -745,7 +839,7 @@ async function startPreview(st) {
   await S.prevStop; // parou e voltou a transmitir rápido: espera a prévia antiga fechar
   st.opening = false;
   if (S.streams.get(SELF) !== st || !S.preview || st.pc) return;
-  const pc = st.pc = recvPc();
+  const pc = st.pc = recvPc(true);
   st.ms = new MediaStream();
   pc.ontrack = e => { if (e.track.kind === 'video') { st.ms.addTrack(e.track); tuneReceiver(e.receiver); attach(st); } };
   try {
@@ -897,7 +991,7 @@ async function guestStart() {
   pc.ontrack = e => { ms.addTrack(e.track); tuneReceiver(e.receiver); const st = S.streams.get(HOST); if (st) attach(st); };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'connected') { toast('Conectado'); closeModal(); }
-    if (pc.connectionState === 'failed') toast('Não foi possível conectar direto (rede com NAT restritivo)', 5000);
+    if (pc.connectionState === 'failed') toast(turn ? 'Não foi possível conectar, nem pelo servidor TURN. Confira em "Servidor TURN" se ele responde.' : 'Não foi possível conectar direto (rede com NAT restritivo). Um servidor TURN resolve isso.', 6000);
     if (['failed', 'closed'].includes(pc.connectionState) && S.role === 'guest' && S.guestPc === pc) lost();
   };
   try {
@@ -1098,6 +1192,9 @@ $('leave').onclick = leave;
 // ---------- estatísticas (1x por segundo) ----------
 async function readStats(pc, prev) {
   const r = await pc.getStats(); const out = { t: performance.now() };
+  // Passando por um servidor TURN (o meu ou o do outro lado)?
+  const tr = [...r.values()].find(s => s.type === 'transport' && s.selectedCandidatePairId), pair = tr && r.get(tr.selectedCandidatePairId);
+  out.turn = !!pair && [pair.localCandidateId, pair.remoteCandidateId].some(i => (r.get(i) || {}).candidateType === 'relay');
   r.forEach(s => {
     if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') out.rtt = s.currentRoundTripTime;
     if (s.type === 'inbound-rtp' && s.kind === 'video') { out.bytes = s.bytesReceived; out.fps = s.framesPerSecond; out.w = s.frameWidth; out.h = s.frameHeight; out.lost = s.packetsLost; out.recv = s.packetsReceived; out.fz = s.freezeCount || 0; out.jbd = s.jitterBufferDelay || 0; out.jbe = s.jitterBufferEmittedCount || 0; }
@@ -1126,7 +1223,7 @@ setInterval(async () => {
   const s = cur && cur.stats;
   const n = S.role === 'host' ? [...S.peers.values()].filter(p => p.state === 'connected').length : S.members.filter(m => !m.off).length - 1;
   const ok = S.role === 'host' ? n > 0 : S.guestPc && S.guestPc.connectionState === 'connected';
-  $('connState').textContent = S.role === 'host' ? (n ? `● ${n} conectado${n > 1 ? 's' : ''}` : 'ninguém conectado') : ok ? '● direta' : 'conectando…';
+  $('connState').textContent = S.role === 'host' ? (n ? `● ${n} conectado${n > 1 ? 's' : ''}` : 'ninguém conectado') : ok ? (!s ? '● conectada' : s.turn ? '● pelo servidor TURN' : '● direta') : 'conectando…';
   $('connState').style.color = ok ? 'var(--good)' : '';
   const lat = s && s.rtt != null ? Math.round(s.rtt * 1000 / 2 + 30) : null; // ~ rede (meio RTT) + captura/encode/decode
   $('sLat').textContent = lat != null ? lat + ' ms' : '—';
