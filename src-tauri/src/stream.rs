@@ -14,7 +14,6 @@ use rtc::peer_connection::configuration::interceptor_registry::register_default_
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
-use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -201,11 +200,10 @@ impl Engine {
         let registry = register_default_interceptors(Registry::new(), &mut me)
             .map_err(|x| e(&x))?
             .with(rtc::interceptor::Slot::from(crate::keyreq::SLOT), crate::keyreq::KeyframeRequests::default());
+        let local = name.starts_with('@') && name != "@relay";
         let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".into(), "stun:stun.cloudflare.com:3478".into()],
-                ..Default::default()
-            }])
+            .with_ice_servers(crate::turn::ice_servers(local))
+            .with_ice_transport_policy(crate::turn::policy(local))
             .build();
 
         let (gather_tx, mut gather_rx) = tmpsc::channel::<()>(1);
@@ -218,7 +216,6 @@ impl Engine {
         let mapping = if name.starts_with('@') { None } else { crate::net::open_port().await };
         let addrs = crate::net::udp_addrs(mapping);
         let runtime = webrtc::runtime::default_runtime().ok_or("runtime indisponível")?;
-        let local = name.starts_with('@') && name != "@relay";
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_configuration(config)

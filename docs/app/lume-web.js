@@ -123,6 +123,8 @@
   const listen = (ev, cb) => { if (!handlers.has(ev)) handlers.set(ev, []); handlers.get(ev).push(cb); return Promise.resolve(() => {}); };
 
   const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
+  let turn = null; // servidor TURN da pessoa (a interface manda com set_turn)
+  const ice = () => turn ? [...ICE, { urls: turn.urls, username: turn.user, credential: turn.pass }] : ICE;
   const gather = (pc, ms = 4000) => pc.iceGatheringState === 'complete' ? Promise.resolve() : new Promise(res => {
     const t = setTimeout(res, ms);
     pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
@@ -242,7 +244,7 @@
 
   // Responde a uma oferta "só recebe" com a minha tela (se houver).
   async function answerOffer(sdp) {
-    const pc = new RTCPeerConnection({ iceServers: ICE });
+    const pc = new RTCPeerConnection({ iceServers: ice() });
     await pc.setRemoteDescription({ type: 'offer', sdp });
     await applyTracks(pc);
     await pc.setLocalDescription(await pc.createAnswer());
@@ -254,6 +256,7 @@
     join_room: joinRoom,
     cancel_join: () => { if (cancel) cancel(); },
     app_version: () => 'web',
+    set_turn: ({ turn: t }) => { turn = t || null; },
 
     create_room: async ({ name, code }) => {
       if (host) { stopBus(host); host = null; }

@@ -206,3 +206,22 @@ h2 { font: 700 var(--step-head)/1.1 "Red Hat Text", sans-serif; letter-spacing: 
   .cta-word { font-size: 25vw; }
   .fcols { grid-template-columns: 1fr 1fr; row-gap: 32px; }
 }
+
+/* ---------- guia (turn.html) ---------- */
+.doc { max-width: 760px; margin: 0 auto; padding: 0 var(--m) 120px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+.doc h1 { font: 900 clamp(44px, 9vw, 84px)/0.95 "Red Hat Display", sans-serif; letter-spacing: -0.04em; margin-top: 64px; }
+.doc .lead { font-size: var(--step-lead); line-height: 1.35; }
+.doc h2 { margin-top: 56px; }
+.doc h3 { font: 700 var(--step-lead)/1.2 "Red Hat Text", sans-serif; margin-top: 24px; }
+.doc p, .doc li, .doc dd { color: #c9c9ce; }
+.doc b, .doc dt { color: var(--ink); font-weight: 700; }
+.doc a:not(.mono) { color: var(--ink); text-underline-offset: 4px; }
+.doc ol { padding-left: 1.3em; display: grid; gap: 8px; }
+.doc dl { display: grid; gap: 6px; }
+.doc dd + dt { margin-top: 14px; }
+.doc code { font: .88em/1.5 Consolas, ui-monospace, monospace; background: var(--surface2); color: var(--ink); padding: 2px 6px; overflow-wrap: anywhere; }
+.doc pre { background: var(--surface); padding: 18px 20px; overflow-x: auto; }
+.doc pre code { background: none; padding: 0; overflow-wrap: normal; }
+.doc .tbl { overflow-x: auto; }
+.doc table { border-collapse: collapse; width: 100%; font-size: var(--step-small); }
+.doc th, .doc td { text-align: left; padding: 12px 16px 12px 0; border-bottom: 1px solid var(--surface2); }

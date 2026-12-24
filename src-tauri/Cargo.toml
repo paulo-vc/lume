@@ -1,6 +1,6 @@
 [package]
 name = "lume"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2021"
 description = "Compartilhamento de tela P2P portátil"
 
@@ -40,6 +40,10 @@ netdev = "0.31"
 # No Linux, a interface roda no WebKitGTK; precisamos dele para ligar o WebRTC e a captura.
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "2.0", features = ["v2_38"] }
+
+# Cópia com um ajuste na escolha do caminho da conexão (ver vendor/README.md).
+[patch.crates-io]
+rtc-ice = { path = "vendor/rtc-ice" }
 
 [profile.release]
 opt-level = "s"
