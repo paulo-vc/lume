@@ -1,8 +1,10 @@
 //! Captura nativa de tela/janela via Windows Graphics Capture.
 //! Sem a barra "está compartilhando" do navegador e, no Windows 11, sem a borda amarela.
 
+use rayon::prelude::*;
 use serde::Serialize;
 use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
@@ -61,10 +63,13 @@ pub fn list_sources() -> Vec<Source> {
     out
 }
 
+/// Em quantas partes a conversão pela CPU divide a imagem (uma por núcleo, sem ocupar o PC inteiro).
+pub const BANDS: usize = 4;
+
 #[derive(Clone)]
 pub struct RawFrame {
     /// pixels na memória (vazio quando o quadro está só na placa de vídeo)
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
     pub width: usize,
     pub height: usize,
     pub gpu: Option<crate::gpu::GpuFrame>,
@@ -104,7 +109,7 @@ impl GraphicsCaptureApiHandler for Handler {
             let (w, h) = (frame.width() as usize, frame.height() as usize);
             let (dev, ctx) = (frame.device().clone(), frame.device_context().clone());
             if let Ok(g) = self.ring.copy(&dev, &ctx, frame.as_raw_texture()) {
-                let _ = self.tx.try_send(RawFrame { bgra: vec![], width: w, height: h, gpu: Some(g) });
+                let _ = self.tx.try_send(RawFrame { bgra: Arc::default(), width: w, height: h, gpu: Some(g) });
                 return Ok(());
             }
         }
@@ -112,7 +117,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let (w, h) = (buf.width() as usize, buf.height() as usize);
         let data = buf.as_nopadding_buffer(&mut self.scratch).to_vec();
         // try_send: se o encoder estiver ocupado o quadro é descartado (nunca acumula atraso).
-        let _ = self.tx.try_send(RawFrame { bgra: data, width: w, height: h, gpu: None });
+        let _ = self.tx.try_send(RawFrame { bgra: Arc::new(data), width: w, height: h, gpu: None });
         Ok(())
     }
 
@@ -209,30 +214,35 @@ pub fn start(source_id: &str, fps: u32, tx: SyncSender<RawFrame>) -> Result<Cont
     }
 }
 
-/// Reduz a resolução (média 2x2 quando possível, senão vizinho mais próximo). Mantém dimensões pares.
-pub fn downscale(f: &RawFrame, max_h: usize) -> RawFrame {
-    let (sw, sh) = (f.width, f.height);
-    let (dw, dh) = crate::gpu::target_dims(sw, sh, max_h);
-    if dw == sw && dh == sh {
-        return f.clone();
-    }
-    let mut out = vec![0u8; dw * dh * 4];
-    let half = sw == dw * 2 && sh == dh * 2;
-    for y in 0..dh {
-        let sy = y * sh / dh;
-        for x in 0..dw {
-            let o = (y * dw + x) * 4;
-            if half {
-                for c in 0..4 {
-                    let p = |xx: usize, yy: usize| f.bgra[(yy * sw + xx) * 4 + c] as u32;
-                    out[o + c] = ((p(2 * x, 2 * y) + p(2 * x + 1, 2 * y) + p(2 * x, 2 * y + 1) + p(2 * x + 1, 2 * y + 1)) / 4) as u8;
-                }
-            } else {
-                let sx = x * sw / dw;
-                let s = (sy * sw + sx) * 4;
-                out[o..o + 4].copy_from_slice(&f.bgra[s..s + 4]);
+/// Escreve em `out` a linha `y` da imagem já no tamanho de saída: média 2x2 quando é exatamente a
+/// metade, senão o ponto mais próximo.
+pub fn scale_row(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), y: usize, out: &mut [u8]) {
+    let line = |y: usize| &src[y * sw * 4..(y + 1) * sw * 4];
+    if (sw, sh) == (dw, dh) {
+        out.copy_from_slice(line(y));
+    } else if sw == dw * 2 && sh == dh * 2 {
+        for ((o, a), b) in out.chunks_exact_mut(4).zip(line(y * 2).chunks_exact(8)).zip(line(y * 2 + 1).chunks_exact(8)) {
+            for c in 0..4 {
+                o[c] = ((a[c] as u32 + a[c + 4] as u32 + b[c] as u32 + b[c + 4] as u32) / 4) as u8;
             }
         }
+    } else {
+        let s = line(y * sh / dh);
+        for (x, o) in out.chunks_exact_mut(4).enumerate() {
+            let i = x * sw / dw * 4;
+            o.copy_from_slice(&s[i..i + 4]);
+        }
     }
-    RawFrame { bgra: out, width: dw, height: dh, gpu: None }
+}
+
+/// Reduz a resolução (ver `scale_row`). Mantém dimensões pares.
+pub fn downscale(f: &RawFrame, max_h: usize) -> RawFrame {
+    let from = (f.width, f.height);
+    let to = crate::gpu::target_dims(f.width, f.height, max_h);
+    if from == to {
+        return f.clone();
+    }
+    let mut out = vec![0u8; to.0 * to.1 * 4];
+    out.par_chunks_exact_mut(to.0 * 4).with_min_len(to.1.div_ceil(BANDS)).enumerate().for_each(|(y, row)| scale_row(&f.bgra, from, to, y, row));
+    RawFrame { bgra: Arc::new(out), width: to.0, height: to.1, gpu: None }
 }

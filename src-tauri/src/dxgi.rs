@@ -358,14 +358,14 @@ pub fn start(hmonitor: *mut std::ffi::c_void, fps: u32, tx: SyncSender<RawFrame>
                                     if gpu_ok && !crate::gpu::disabled() {
                                         if let Ok(g) = ring.copy(&dev, &ctx, &tex) {
                                             cursor.draw_on_gpu(&dev, &ctx, &g.tex, d.Width, d.Height);
-                                            let _ = tx.try_send(RawFrame { bgra: vec![], width: w, height: h, gpu: Some(g) });
+                                            let _ = tx.try_send(RawFrame { bgra: Default::default(), width: w, height: h, gpu: Some(g) });
                                             last_sent = Some(now);
                                         }
                                     } else if let Some(mut bgra) = readback_cpu(&dev, &ctx, &tex, &mut cpu_staging, d.Width, d.Height) {
                                         if cursor.visible {
                                             cursor.blend_onto(&mut bgra, w, h, 0, 0);
                                         }
-                                        let _ = tx.try_send(RawFrame { bgra, width: w, height: h, gpu: None });
+                                        let _ = tx.try_send(RawFrame { bgra: bgra.into(), width: w, height: h, gpu: None });
                                         last_sent = Some(now);
                                     }
                                 }

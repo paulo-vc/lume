@@ -448,7 +448,8 @@ static HW_BROKEN: AtomicBool = AtomicBool::new(false);
 /// Com o conversor, o quadro vai da captura ao encoder sem sair da placa de vídeo.
 enum VideoEnc {
     Hw(crate::mf::HwEncoder, Option<crate::gpu::Converter>),
-    Sw(Encoder),
+    /// (e a altura máxima: na CPU a imagem é reduzida antes de codificar)
+    Sw(Encoder, usize),
 }
 
 impl VideoEnc {
@@ -480,13 +481,13 @@ impl VideoEnc {
                 }
             }
         }
-        make_encoder(q, bps).map(Self::Sw)
+        make_encoder(q, bps).map(|e| Self::Sw(e, q.res as usize))
     }
     /// Troca o bitrate em andamento. false = este encoder não deixa (aí é recriado).
     fn set_bitrate(&mut self, bps: u32) -> bool {
         match self {
             Self::Hw(e, _) => e.set_bitrate(bps),
-            Self::Sw(_) => false,
+            Self::Sw(..) => false,
         }
     }
     fn name(&self) -> String {
@@ -496,13 +497,13 @@ impl VideoEnc {
                 e.name.trim_end_matches("Encoder").trim_end_matches("h264").trim(),
                 if c.is_some() && e.uses_gpu() { "GPU direto" } else { "GPU" }
             ),
-            Self::Sw(_) => "OpenH264 (CPU)".into(),
+            Self::Sw(..) => "OpenH264 (CPU)".into(),
         }
     }
     fn force_idr(&mut self) {
         match self {
             Self::Hw(e, _) => e.force_keyframe(),
-            Self::Sw(e) => e.force_intra_frame(),
+            Self::Sw(e, _) => e.force_intra_frame(),
         }
     }
     fn encode(&mut self, f: &RawFrame) -> Result<Vec<u8>, String> {
@@ -514,8 +515,9 @@ impl VideoEnc {
                 let r = c.convert(&g.tex).map_err(|x| x.message()).and_then(|t| e.encode_texture(&t));
                 r.inspect_err(|_| crate::gpu::BROKEN.store(true, Ordering::SeqCst))
             }
-            (Self::Hw(e, None), None) => e.encode(&f.bgra).inspect_err(|_| HW_BROKEN.store(true, Ordering::SeqCst)),
-            (Self::Sw(e), None) => {
+            (Self::Hw(e, None), None) => e.encode(&f.bgra, (f.width, f.height)).inspect_err(|_| HW_BROKEN.store(true, Ordering::SeqCst)),
+            (Self::Sw(e, max_h), None) => {
+                let f = capture::downscale(f, *max_h);
                 let yuv = YUVBuffer::from_bgra8_source(BgraSliceU8::new(&f.bgra, (f.width, f.height)));
                 e.encode(&yuv).map(|bs| bs.to_vec()).map_err(|x| x.to_string())
             }
@@ -787,6 +789,7 @@ fn encode_loop(
     stop: Arc<AtomicBool>,
     app: Emit,
 ) {
+    let _awake = crate::awake::Awake::new();
     let mut q = quality.lock().unwrap().clone();
     let mut seen = ver.load(Ordering::SeqCst);
     let mut enc: Option<VideoEnc> = None;
@@ -831,8 +834,8 @@ fn encode_loop(
             q = quality.lock().unwrap().clone();
             enc = None;
         }
-        // Na GPU o conversor reduz junto com a conversão de cor; na CPU reduz aqui.
-        let f = if raw.gpu.is_some() { raw.clone() } else { capture::downscale(&raw, q.res as usize) };
+        // Quem reduz a imagem para `out_dims` é o encoder, junto com a conversão de cor.
+        let f = raw.clone();
         let out_dims = crate::gpu::target_dims(raw.width, raw.height, q.res as usize);
         let src_dims = (raw.width, raw.height);
         last_raw = Some(raw);

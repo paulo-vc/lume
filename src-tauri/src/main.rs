@@ -6,6 +6,8 @@
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod awake;
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod dxgi;
