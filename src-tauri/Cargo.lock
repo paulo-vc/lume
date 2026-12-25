@@ -2450,6 +2450,7 @@ dependencies = [
  "netdev",
  "openh264",
  "rand 0.8.8",
+ "rayon",
  "rtc",
  "rumqttc",
  "scrypt",

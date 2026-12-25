@@ -2,6 +2,8 @@
 //! Entrada NV12 em memória do sistema; saída Annex B (igual ao OpenH264), então o resto do
 //! pipeline não muda. Se nada funcionar, quem chama cai para o OpenH264.
 
+use crate::capture::{scale_row, BANDS};
+use rayon::prelude::*;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, PWSTR};
@@ -205,10 +207,10 @@ impl HwEncoder {
         self.dxgi.is_some()
     }
 
-    /// Codifica um quadro BGRA (já no tamanho do encoder). Devolve o que saiu (pode ser vazio).
-    pub fn encode(&mut self, bgra: &[u8]) -> Result<Vec<u8>, String> {
+    /// Codifica um quadro BGRA de tamanho `from`, reduzindo para o do encoder. Devolve o que saiu (pode ser vazio).
+    pub fn encode(&mut self, bgra: &[u8], from: (usize, usize)) -> Result<Vec<u8>, String> {
         let e = |x: windows::core::Error| x.message();
-        bgra_to_nv12(bgra, self.width, self.height, &mut self.nv12);
+        bgra_to_nv12(bgra, from, (self.width, self.height), &mut self.nv12);
         let sample = unsafe {
             let buf = MFCreateMemoryBuffer(self.nv12.len() as u32).map_err(e)?;
             let mut p = std::ptr::null_mut();
@@ -359,34 +361,76 @@ impl Drop for HwEncoder {
     }
 }
 
-/// BGRA -> NV12 (BT.601, faixa limitada), mesmo padrão que o OpenH264 usa.
-pub fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, out: &mut [u8]) {
+/// BGRA -> NV12 (BT.601, faixa limitada), mesmo padrão que o OpenH264 usa. Reduz de `from` para `to`
+/// na mesma passada (ver `capture::scale_row`), em algumas partes ao mesmo tempo.
+pub fn bgra_to_nv12(bgra: &[u8], from: (usize, usize), to: (usize, usize), out: &mut [u8]) {
+    let (w, h) = to;
     let (y_plane, uv) = out.split_at_mut(w * h);
-    for (row, yrow) in y_plane.chunks_exact_mut(w).enumerate().take(h) {
-        let src = &bgra[row * w * 4..(row + 1) * w * 4];
-        for (x, y) in yrow.iter_mut().enumerate() {
-            let (b, g, r) = (src[x * 4] as i32, src[x * 4 + 1] as i32, src[x * 4 + 2] as i32);
-            *y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+    // Cada parte tem `band` linhas de cor, e cada linha de cor vale por duas de brilho.
+    let band = (h / 2).div_ceil(BANDS).max(1);
+    y_plane.par_chunks_mut(w * 2 * band).zip(uv.par_chunks_mut(w * band)).enumerate().for_each(|(i, (ys, uvs))| {
+        let (mut a, mut b) = (vec![0u8; w * 4], vec![0u8; w * 4]);
+        for (j, (y2, dst)) in ys.chunks_exact_mut(w * 2).zip(uvs.chunks_exact_mut(w)).enumerate() {
+            let y = (i * band + j) * 2;
+            scale_row(bgra, from, to, y, &mut a);
+            scale_row(bgra, from, to, y + 1, &mut b);
+            let (y0, y1) = y2.split_at_mut(w);
+            luma(&a, y0);
+            luma(&b, y1);
+            for ((d, p), q) in dst.chunks_exact_mut(2).zip(a.chunks_exact(8)).zip(b.chunks_exact(8)) {
+                let avg = |c: usize| (p[c] as i32 + p[c + 4] as i32 + q[c] as i32 + q[c + 4] as i32) / 4;
+                let (b, g, r) = (avg(0), avg(1), avg(2));
+                d[0] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                d[1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            }
         }
-    }
-    for cy in 0..h / 2 {
-        let r0 = &bgra[(cy * 2) * w * 4..];
-        let r1 = &bgra[(cy * 2 + 1) * w * 4..];
-        let dst = &mut uv[cy * w..cy * w + w];
-        for cx in 0..w / 2 {
-            let i = cx * 8;
-            let b = (r0[i] as i32 + r0[i + 4] as i32 + r1[i] as i32 + r1[i + 4] as i32) / 4;
-            let g = (r0[i + 1] as i32 + r0[i + 5] as i32 + r1[i + 1] as i32 + r1[i + 5] as i32) / 4;
-            let r = (r0[i + 2] as i32 + r0[i + 6] as i32 + r1[i + 2] as i32 + r1[i + 6] as i32) / 4;
-            dst[cx * 2] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            dst[cx * 2 + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-        }
+    });
+}
+
+fn luma(row: &[u8], out: &mut [u8]) {
+    for (y, p) in out.iter_mut().zip(row.chunks_exact(4)) {
+        let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+        *y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conversão numa passada só dá os mesmos bytes que o cálculo ponto a ponto de antes.
+    #[test]
+    fn nv12_matches_reference() {
+        for (from, to) in [((64, 36), (64, 36)), ((128, 72), (64, 36)), ((256, 144), (192, 108)), ((97, 55), (96, 54)), ((10, 6), (10, 6)), ((4, 2), (2, 2))] {
+            let ((sw, sh), (w, h)) = (from, to);
+            let src: Vec<u8> = (0..sw * sh * 4).map(|i| ((i * 7919) >> 3) as u8).collect();
+            let px = |x: usize, y: usize, c: usize| -> i32 {
+                let p = |x: usize, y: usize| src[(y * sw + x) * 4 + c] as i32;
+                if sw == w * 2 && sh == h * 2 {
+                    (p(2 * x, 2 * y) + p(2 * x + 1, 2 * y) + p(2 * x, 2 * y + 1) + p(2 * x + 1, 2 * y + 1)) / 4
+                } else {
+                    p(x * sw / w, y * sh / h)
+                }
+            };
+            let mut want = vec![0u8; w * h * 3 / 2];
+            for y in 0..h {
+                for x in 0..w {
+                    want[y * w + x] = (((66 * px(x, y, 2) + 129 * px(x, y, 1) + 25 * px(x, y, 0) + 128) >> 8) + 16) as u8;
+                }
+            }
+            for y in 0..h / 2 {
+                for x in 0..w / 2 {
+                    let avg = |c| (px(2 * x, 2 * y, c) + px(2 * x + 1, 2 * y, c) + px(2 * x, 2 * y + 1, c) + px(2 * x + 1, 2 * y + 1, c)) / 4;
+                    let (b, g, r) = (avg(0), avg(1), avg(2));
+                    want[w * h + y * w + 2 * x] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    want[w * h + y * w + 2 * x + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                }
+            }
+            let mut got = vec![0u8; w * h * 3 / 2];
+            bgra_to_nv12(&src, from, to, &mut got);
+            assert!(got == want, "{from:?} -> {to:?}");
+        }
+    }
 
     #[test]
     #[ignore]
@@ -408,7 +452,7 @@ mod tests {
             if i == 60 {
                 enc.force_keyframe();
             }
-            let o = enc.encode(&frame).unwrap();
+            let o = enc.encode(&frame, (w, h)).unwrap();
             if !o.is_empty() {
                 nonempty += 1;
                 bytes += o.len();

@@ -337,6 +337,7 @@ $('peers').onclick = e => {
   const p = S.peers.get(id), r = curSaved();
   if (p && r && p.uid) { r.members = r.members.filter(m => m.uid !== p.uid); saveRooms(); }
   sendPeer(id, { t: 'kick' });
+  if (p) p.open = false; // daqui em diante não recebe mais nada, nem um código novo
   setTimeout(() => {
     dropPeer(id);
     toast(`${id} saiu da sala. Para essa pessoa não voltar, troque o código em Convidar.`, 6000);
@@ -379,7 +380,7 @@ function openModal(kind) {
       <div class="act"><button class="btn ghost" id="rot" title="O código antigo para de funcionar para todos">Trocar código</button><button class="btn ghost" id="x">Fechar</button><button class="btn pri" id="cp">Copiar código</button></div>`;
     $('x').onclick = closeModal;
     $('cp').onclick = () => copy(S.room.code);
-    $('rot').onclick = async () => { const old = curSaved(); S.room = await invoke('new_code'); if (old) { old.code = S.room.code; saveRooms(); } render(); openModal('invite'); toast('O código antigo parou de funcionar'); };
+    $('rot').onclick = async () => { const old = curSaved(); S.room = await invoke('new_code'); if (old) { old.code = S.room.code; saveRooms(); } broadcast({ t: 'code', code: S.room.code }); render(); openModal('invite'); toast('O código antigo parou de funcionar. Quem está na sala já recebeu o novo; para quem está fora, mande de novo.', 6000); };
     const check = async () => {
       if (!$('relay')) return;
       const n = await invoke('relays_online').catch(() => 0);
@@ -547,7 +548,7 @@ function refresh() { renderPeers(); syncStreams(); }
 listen('ctl-open', ({ payload: id }) => {
   const p = S.peers.get(id); if (S.role !== 'host' || !p || p.open) return;
   p.open = true;
-  sendPeer(id, { t: 'hello', you: id, room: S.room.name });
+  sendPeer(id, { t: 'hello', you: id, room: S.room.name, code: S.room.code });
   for (const [who, av] of S.avs) if (av && who !== id) sendPeer(id, { t: 'av', id: who, av });
   if (S.avs.get(id)) broadcast({ t: 'av', id, av: S.avs.get(id) }, id);
   pushRoster();
@@ -601,9 +602,21 @@ listen('peer-state', ({ payload: [id, st] }) => {
   renderPeers();
 });
 
+// Convidado: o anfitrião trocou o código. Passo a usar o novo, senão eu não voltaria depois de uma
+// queda e, se assumisse a sala, a abriria com o código antigo. Devolve se mudou.
+function adoptCode(c) {
+  const code = normCode(c);
+  if (!/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/.test(code) || code === S.joinCode) return false;
+  const saved = roomByCode(S.joinCode);
+  if (saved) { if (roomByCode(code)) rooms = rooms.filter(r => r !== saved); else saved.code = code; }
+  S.joinCode = code; if (S.room) S.room.code = code;
+  saveRooms(); return true;
+}
 function onHostMsg(text) {
   let m; try { m = JSON.parse(text); } catch { return; }
+  if (m.t === 'code' && adoptCode(m.code)) toast('O anfitrião trocou o código da sala. O novo já está salvo aqui.', 5000);
   if (m.t === 'hello') {
+    adoptCode(m.code); // (trocado enquanto eu entrava)
     S.me = String(m.you); S.room = { name: String(m.room || 'Sala').slice(0, 40), code: S.joinCode }; rememberRoom(S.joinCode, S.room.name, 'guest'); render();
     // Entrei na sala que eu mesmo passei adiante: entrego ao novo anfitrião a lista de quem já passou por ela.
     if (S.handover) { sendHost({ t: 'handover', members: S.handover.members }); S.handover = null; }
