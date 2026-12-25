@@ -1,9 +1,9 @@
 //! Enquanto este PC transmite, pede ao Windows para não economizar energia com o Lume.
 //!
-//! O codificador da placa espera por eventos a cada quadro. No relógio padrão do Windows (15,6 ms)
-//! essa espera dava uns 31 ms por quadro, e a transmissão saía a 32 fps mesmo pedindo 60. O Windows 11
-//! também ignora o relógio fino e desacelera programas cobertos ou minimizados, que é como o Lume fica
-//! quando a pessoa transmite um jogo.
+//! O driver da placa usa o relógio fino do Windows para esperar cada quadro codificado. O Windows 11
+//! ignora esse relógio em programas que ele considera fora de vista (quando a pessoa transmite um jogo,
+//! por exemplo): cada quadro passa a levar uns 31 ms (duas batidas do relógio padrão, de 15,6 ms) e a
+//! transmissão sai a 32 fps mesmo pedindo 60. IGNORE_TIMER_RESOLUTION desligado é o que resolve isso.
 
 use std::sync::Mutex;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
